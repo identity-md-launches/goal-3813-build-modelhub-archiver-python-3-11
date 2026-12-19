@@ -155,7 +155,7 @@ class AppTests(TestCase):
         code, output, _ = self.invoke("report")
         self.assertEqual(code, 0)
         report = json.loads(output)
-        self.assertEqual(set(report), {"generated_at", "rows", "budgets", "totals"})
+        self.assertEqual(set(report), {"generated_at", "rows", "budgets", "totals", "progress"})
         self.assertTrue(report["generated_at"].endswith("+00:00"))
         row = report["rows"][0]
         self.assertEqual(row["repo"], "owner/model")

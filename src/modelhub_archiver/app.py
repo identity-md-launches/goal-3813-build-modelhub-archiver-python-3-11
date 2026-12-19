@@ -14,14 +14,25 @@ from typing import Any, NoReturn, TextIO
 
 from .core.config import Config, ConfigError, load_config
 from .core.errors import ArchiverError
-from .core.model import Row
+from .core.model import Row, Status
 from .pipeline import Engine, RunSummary, build_engine
 from .pipeline._redact import redact
 from .state import Budget, LockHeld, tree_bytes
+from .state.store import EVENT_INTENT, Event
 
 logger = logging.getLogger("modelhub_archiver")
 _REPO = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 EngineFactory = Callable[[Config], Engine]
+
+#: Durable event stages whose structured fields the report may expose.
+REGISTRY_STAGES: tuple[str, ...] = ("registry.create", "registry.push")
+#: Registry event outcomes mapped to the reported transaction status.
+_TX_STATUS: dict[str, str] = {"sent": "pending", "mined": "mined", "reverted": "reverted"}
+_FINAL_TX: frozenset[str] = frozenset({"mined", "reverted"})
+_TX_HASH = re.compile(r"0x[0-9a-fA-F]{64}\Z")
+_TIMING_STAGE = re.compile(r"[a-z][a-z_]{0,31}\Z")
+_TIMING_OUTCOMES: frozenset[str] = frozenset(status.value for status in Status)
+_PIPELINE_PREFIX = "pipeline."
 
 
 class _Parser(argparse.ArgumentParser):
@@ -88,8 +99,73 @@ def _status(engine: Engine, output: TextIO) -> None:
         print(f"{row.repo}\t{row.hf_commit}\t{row.stage.value}\t{row.status.value}\t{_safe(row.last_error)}", file=output)
 
 
+def _detail(event: Event) -> dict[str, object]:
+    try:
+        decoded: object = json.loads(event.detail)
+    except ValueError:
+        return {}
+    return decoded if isinstance(decoded, dict) else {}
+
+
+def _cost(value: object) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _progress(events: Sequence[Event]) -> dict[str, object]:
+    """Allowlisted, structured progress for one revision's durable events.
+
+    Only registry tx hashes (0x + 64 hex), their status, paid gas (from mined or
+    reverted receipts) and pipeline stage timings are read; event details are
+    never copied. Transactions are deduplicated by hash and a settled status is
+    never downgraded by a later ``sent`` record.
+    """
+    txs: dict[str, dict[str, object]] = {}
+    last_kind: dict[str, str] = {}
+    timings: list[dict[str, object]] = []
+    for event in events:
+        if event.stage in REGISTRY_STAGES:
+            last_kind[event.stage] = event.kind
+            status = _TX_STATUS.get(event.outcome)
+            if event.kind == EVENT_INTENT or status is None:
+                continue
+            tx = _detail(event).get("tx")
+            if not isinstance(tx, str) or not _TX_HASH.fullmatch(tx):
+                continue
+            key = tx.lower()
+            entry = txs.setdefault(key, {"stage": event.stage, "tx": tx, "status": "pending",
+                                         "gas_paid_wei": None})
+            if entry["status"] in _FINAL_TX:
+                continue
+            entry["status"] = status
+            if status in _FINAL_TX:
+                entry["gas_paid_wei"] = _cost(_detail(event).get("cost"))
+        elif event.kind == "pipeline" and event.stage.startswith(_PIPELINE_PREFIX):
+            name = event.stage[len(_PIPELINE_PREFIX):]
+            if not _TIMING_STAGE.fullmatch(name):
+                continue
+            timings.append({
+                "stage": name,
+                "started_at": event.started_at.astimezone(UTC).isoformat(),
+                "ended_at": event.ended_at.astimezone(UTC).isoformat(),
+                "seconds": max(0.0, event.seconds),
+                "outcome": event.outcome if event.outcome in _TIMING_OUTCOMES else "unknown",
+            })
+    transactions = list(txs.values())
+    return {
+        "transactions": transactions,
+        "observed_gas_wei": sum(
+            cost for entry in transactions if isinstance(cost := entry["gas_paid_wei"], int)
+        ),
+        "unresolved_intents": sorted(s for s, kind in last_kind.items() if kind == EVENT_INTENT),
+        "stage_timings": timings,
+    }
+
+
 def _report(engine: Engine, output: TextIO) -> None:
     records = engine.store.list_by_status()
+    grouped: dict[tuple[str, str], list[Event]] = {}
+    for event in engine.store.events():
+        grouped.setdefault((event.repo, event.hf_commit), []).append(event)
     metadata = {
         (str(record["repo"]), str(record["hf_commit"])): {
             "discovered_at": str(record["discovered_at"]),
@@ -101,10 +177,22 @@ def _report(engine: Engine, output: TextIO) -> None:
         ).fetchall()
     }
     rows: list[dict[str, object]] = []
+    progress_rows: list[dict[str, object]] = []
+    seen_txs: dict[str, dict[str, object]] = {}
     for row in records:
         rendered = _row_fields(row)
         rendered.update(metadata[(row.repo, row.hf_commit)])
         rows.append(rendered)
+        progress = _progress(grouped.get((row.repo, row.hf_commit), []))
+        transactions = progress["transactions"]
+        assert isinstance(transactions, list)
+        for entry in transactions:
+            seen_txs.setdefault(str(entry["tx"]).lower(), entry)
+        progress_rows.append({
+            "repo": row.repo, "hf_commit": row.hf_commit,
+            "stage": row.stage.value, "status": row.status.value, **progress,
+        })
+    tx_counts = Counter(str(entry["status"]) for entry in seen_txs.values())
     counts = Counter(row.status.value for row in records)
     budgets = engine.ledger.report_json()
     disk_cap = engine.ledger.cap(Budget.DISK)
@@ -128,6 +216,20 @@ def _report(engine: Engine, output: TextIO) -> None:
             "uploaded_bytes": sum(row.uploaded_bytes for row in records),
             "usdfc_spent": sum(row.usdfc_spent for row in records),
             "gas_wei": sum(row.gas_wei for row in records),
+        },
+        # Additive: durable transaction evidence and stage timings, one entry per row
+        # in the same order as ``rows``; existing row and total fields are unchanged.
+        "progress": {
+            "rows": progress_rows,
+            "totals": {
+                "observed_gas_wei": sum(
+                    cost for entry in seen_txs.values()
+                    if isinstance(cost := entry["gas_paid_wei"], int)
+                ),
+                "transactions": {
+                    status: tx_counts.get(status, 0) for status in ("mined", "pending", "reverted")
+                },
+            },
         },
     }
     print(json.dumps(payload, sort_keys=True, separators=(",", ":")), file=output)

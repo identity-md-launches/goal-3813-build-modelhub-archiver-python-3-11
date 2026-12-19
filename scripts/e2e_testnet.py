@@ -12,6 +12,14 @@ Run it from an installed checkout, for example::
 The underlying archiver persists its normal resumable state.  Re-running this
 script therefore resumes an interrupted exercise instead of creating a new
 unrelated workflow.
+
+After the send pass, pins whose only problem is a pending registry receipt get
+at most ``--resume-attempts`` look-ups (``--resume-wait`` seconds apart) through
+the same archiver with ``run --send --limit 0 --only <pending pins>``: saved
+hashes are looked up, never re-sent, and other rows are not touched. If they are
+still pending, an exact ``resume`` instruction is printed. Exit codes: 0 both
+pins completed, 1 failed, 3 budget stop, 5 blocked, 6 receipts still pending,
+2 usage/configuration/preflight refusal.
 """
 
 from __future__ import annotations
@@ -49,6 +57,21 @@ DIAGNOSTIC_LIMIT = 300
 MIN_PIECE_BYTES = 127
 CALIBRATION_CHAIN_ID = 314159
 SEPOLIA_CHAIN_ID = 11155111
+DEFAULT_RESUME_ATTEMPTS = 3
+MAX_RESUME_ATTEMPTS = 20
+DEFAULT_RESUME_WAIT = 30.0
+MAX_RESUME_WAIT = 600.0
+
+#: Per-model outcomes, worst first; the process exit code follows the worst one.
+PENDING = "pending"
+BUDGET_STOP = "budget_stop"
+BLOCKED = "blocked"
+FAILED = "failed"
+COMPLETED = "completed"
+EXIT_CODES: dict[str, int] = {FAILED: 1, BLOCKED: 5, BUDGET_STOP: 3, PENDING: 6, COMPLETED: 0}
+_SEVERITY: tuple[str, ...] = (FAILED, BLOCKED, BUDGET_STOP, PENDING, COMPLETED)
+_TX_HASH_CHARS = frozenset("0123456789abcdefABCDEF")
+_PROGRESS_FIELDS: tuple[str, ...] = ("transactions", "unresolved_intents", "stage_timings")
 
 
 @dataclass(frozen=True)
@@ -105,6 +128,7 @@ Previewer = Callable[[Config, TestModel], HfPreview]
 ArchiveRunner = Callable[[Path, tuple[str, ...]], ArchiveResult]
 ChainIdReader = Callable[[str], int]
 MonotonicClock = Callable[[], float]
+Sleeper = Callable[[float], None]
 
 
 class _Parser(argparse.ArgumentParser):
@@ -129,7 +153,29 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--config", required=True, metavar="FILE")
     parser.add_argument("--send", action="store_true", help="perform the testnet exercise")
+    parser.add_argument(
+        "--resume-attempts", type=_attempts, default=DEFAULT_RESUME_ATTEMPTS, metavar="N",
+        help=f"receipt look-ups for pending pins after the send pass (0-{MAX_RESUME_ATTEMPTS})",
+    )
+    parser.add_argument(
+        "--resume-wait", type=_wait, default=DEFAULT_RESUME_WAIT, metavar="SECONDS",
+        help=f"pause before each pending look-up (0-{MAX_RESUME_WAIT:g})",
+    )
     return parser
+
+
+def _attempts(value: str) -> int:
+    number = int(value)
+    if not 0 <= number <= MAX_RESUME_ATTEMPTS:
+        raise argparse.ArgumentTypeError(f"must be 0..{MAX_RESUME_ATTEMPTS}")
+    return number
+
+
+def _wait(value: str) -> float:
+    number = float(value)
+    if not 0.0 <= number <= MAX_RESUME_WAIT:  # also rejects nan
+        raise argparse.ArgumentTypeError(f"must be 0..{MAX_RESUME_WAIT:g}")
+    return number
 
 
 def rpc_chain_id(rpc_url: str) -> int:
@@ -285,6 +331,25 @@ def archiver_send(config_path: Path, targets: tuple[str, ...]) -> ArchiveResult:
     return ArchiveResult(run_code, run, report)
 
 
+def resume_command(config_path: Path, targets: Sequence[str]) -> list[str]:
+    """The exact archiver call that only looks up and continues ``targets``.
+
+    ``--limit 0`` disables discovery and ``--only`` restricts the run to the
+    pending pins; saved transaction hashes are looked up, never re-sent.
+    """
+    return ["modelhub-archiver", "--config", str(config_path), "run", "--send",
+            "--limit", "0", "--only", *targets]
+
+
+def archiver_resume(config_path: Path, targets: tuple[str, ...]) -> ArchiveResult:
+    """One bounded resume pass of the same archiver, restricted to ``targets``."""
+    run_code, run = _json_output(resume_command(config_path, targets)[1:])
+    report_code, report = _json_output(("--config", str(config_path), "report"))
+    if report_code != 0:
+        raise E2EError(f"archiver report exited {report_code}")
+    return ArchiveResult(run_code, run, report)
+
+
 def _rows(report: dict[str, object]) -> dict[tuple[str, str], dict[str, object]]:
     raw_rows = report.get("rows")
     if not isinstance(raw_rows, list):
@@ -296,6 +361,20 @@ def _rows(report: dict[str, object]) -> dict[tuple[str, str], dict[str, object]]
         repo, commit = raw.get("repo"), raw.get("hf_commit")
         if isinstance(repo, str) and isinstance(commit, str):
             found[(repo.casefold(), commit)] = {str(key): value for key, value in raw.items()}
+    # Additive durable evidence (``report.progress.rows``); older reports lack it.
+    progress = report.get("progress")
+    extra = progress.get("rows") if isinstance(progress, dict) else None
+    for raw in extra if isinstance(extra, list) else []:
+        if not isinstance(raw, dict):
+            continue
+        repo, commit = raw.get("repo"), raw.get("hf_commit")
+        if not isinstance(repo, str) or not isinstance(commit, str):
+            continue
+        row = found.get((repo.casefold(), commit))
+        if row is not None:
+            for key in _PROGRESS_FIELDS:
+                if key in raw:
+                    row[key] = raw[key]
     return found
 
 
@@ -327,18 +406,104 @@ def _tx_hashes(row: dict[str, object]) -> dict[str, list[str]]:
     return {key: value for key, value in hashes.items() if value}
 
 
+def _is_tx(value: object) -> bool:
+    return (isinstance(value, str) and len(value) == 66 and value.startswith("0x")
+            and all(char in _TX_HASH_CHARS for char in value[2:]))
+
+
+def _transactions(row: dict[str, object] | None) -> list[dict[str, object]]:
+    """Observed registry transactions from the report, one per hash.
+
+    Only ``stage``, ``tx``, ``status`` and ``gas_paid_wei`` are read; extra proof
+    fields are ignored. Malformed entries are dropped, never repaired or invented.
+    """
+    raw = None if row is None else row.get("transactions")
+    if not isinstance(raw, list):
+        return []
+    found: dict[str, dict[str, object]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        tx, status, stage = entry.get("tx"), entry.get("status"), entry.get("stage")
+        if not _is_tx(tx) or status not in ("pending", "mined", "reverted"):
+            continue
+        assert isinstance(tx, str)
+        gas = entry.get("gas_paid_wei")
+        found.setdefault(tx.lower(), {
+            "stage": stage if isinstance(stage, str) else None,
+            "tx": tx,
+            "status": status,
+            "gasPaidWei": gas if type(gas) is int and gas >= 0 else None,
+        })
+    return list(found.values())
+
+
+def _persisted_timings(row: dict[str, object] | None) -> list[dict[str, object]]:
+    raw = None if row is None else row.get("stage_timings")
+    if not isinstance(raw, list):
+        return []
+    keep = ("stage", "started_at", "ended_at", "seconds", "outcome")
+    return [{key: entry.get(key) for key in keep} for entry in raw if isinstance(entry, dict)]
+
+
+def classify(row: dict[str, object] | None, stopped_by: object) -> str:
+    """One of completed, pending, budget_stop, blocked or failed for a report row."""
+    if row is None:
+        return FAILED
+    stage, status = row.get("stage"), row.get("status")
+    if stage == "registered" and status == "done":
+        return COMPLETED
+    if status == "blocked":
+        return BLOCKED
+    if status != "active":
+        return FAILED
+    intents = row.get("unresolved_intents")
+    if isinstance(intents, list) and intents:
+        return BLOCKED  # a send with no saved hash: never guessed or re-sent
+    if any(tx["status"] == "pending" for tx in _transactions(row)):
+        return PENDING
+    if stopped_by is not None:
+        return BUDGET_STOP
+    return BLOCKED
+
+
+def outcomes(archive: ArchiveResult) -> dict[str, str]:
+    """Classify each fixed pin by ``target`` from one report."""
+    rows = _rows(archive.report)
+    stopped_by = archive.run.get("stopped_by")
+    return {
+        model.target: classify(rows.get((model.repo.casefold(), model.commit)), stopped_by)
+        for model in MODELS
+    }
+
+
+def overall(states: dict[str, str]) -> str:
+    """The worst per-model outcome."""
+    for outcome in _SEVERITY:
+        if outcome in states.values():
+            return outcome
+    return FAILED
+
+
 def render_results(
     archive: ArchiveResult,
     preflight_seconds: dict[tuple[str, str], float],
     output: TextIO,
+    *,
+    resumes: Sequence[ArchiveResult] = (),
 ) -> bool:
     """Print per-stage and per-model JSON records, then one final JSON summary.
 
     The return value says whether every pinned row reached the registry; callers
     should return a non-zero process status when it is false.
     """
-    report_rows = _rows(archive.report)
+    final = resumes[-1] if resumes else archive
+    report_rows = _rows(final.report)
     timings = _timings(archive.run)
+    for later in resumes:
+        for key, extra in _timings(later.run).items():
+            timings[key] = [*timings.get(key, []), *extra]
+    states = outcomes(final) if resumes else outcomes(archive)
     rendered: list[dict[str, object]] = []
     all_registered = True
     for model in MODELS:
@@ -367,17 +532,62 @@ def render_results(
             "bundleCID": None if row is None else row.get("bundle_cid"),
             "txHashes": {} if row is None else _tx_hashes(row),
             "stages": stages,
+            "outcome": states[model.target],
+            "transactions": _transactions(row),
+            "persistedStages": _persisted_timings(row),
+            "lastError": None if row is None or not isinstance(row.get("last_error"), str)
+            else redact(str(row.get("last_error"))),
         }
         rendered.append(record)
         print(json.dumps(record, sort_keys=True), file=output)
     summary = {
         "event": "summary",
         "archiverExitCode": archive.exit_code,
+        "resumeExitCodes": [later.exit_code for later in resumes],
         "registered": all_registered,
+        "outcome": overall(states),
+        "stoppedBy": final.run.get("stopped_by") if isinstance(final.run.get("stopped_by"), str) else None,
         "models": rendered,
     }
     print(json.dumps(summary, sort_keys=True), file=output)
     return all_registered
+
+
+def resume_pending(
+    archive: ArchiveResult,
+    config_path: Path,
+    attempts: int,
+    wait: float,
+    resume_runner: ArchiveRunner,
+    sleep: Sleeper,
+    output: TextIO,
+) -> list[ArchiveResult]:
+    """Bounded receipt look-ups for pins whose only problem is a pending receipt.
+
+    Each pass runs the same archiver restricted to the pending pins with discovery
+    off. Rows that are blocked, failed, budget-stopped or done are never touched,
+    and nothing is resumed once any pin is in a worse state than pending.
+    """
+    results: list[ArchiveResult] = []
+    current = archive
+    for attempt in range(1, attempts + 1):
+        states = outcomes(current)
+        pending = tuple(target for target, outcome in states.items() if outcome == PENDING)
+        if not pending or any(outcome not in (PENDING, COMPLETED) for outcome in states.values()):
+            break
+        sleep(wait)
+        print(json.dumps({"event": "resume_attempt", "attempt": attempt, "targets": list(pending)},
+                         sort_keys=True), file=output)
+        try:
+            current = resume_runner(config_path, pending)
+        except (E2EError, ArchiverError, OSError, ValueError) as exc:
+            # Stop looking; the last durable report still stands and the exact
+            # resume instruction is printed by the caller.
+            print(json.dumps({"event": "resume_error", "attempt": attempt,
+                              "error": diagnostic(exc)}, sort_keys=True), file=output)
+            break
+        results.append(current)
+    return results
 
 
 def _secrets(config: Config | None) -> tuple[str, ...]:
@@ -417,6 +627,8 @@ def run(
     chain_id: ChainIdReader = rpc_chain_id,
     monotonic: MonotonicClock = time.monotonic,
     output: TextIO | None = None,
+    resume_runner: ArchiveRunner = archiver_resume,
+    sleep: Sleeper = time.sleep,
 ) -> int:
     """Execute the script with injectable ports for fake-only unit tests."""
     stream = sys.stdout if output is None else output
@@ -455,8 +667,26 @@ def run(
             preflight_seconds[(model.repo.casefold(), model.commit)] = max(0.0, elapsed)
         validate_previews(previews)
         archive = archive_runner(config_path, tuple(model.target for model in MODELS))
-        registered = render_results(archive, preflight_seconds, stream)
-        return 0 if registered and archive.exit_code == 0 else 1
+        resumes = resume_pending(
+            archive, config_path, parsed.resume_attempts, parsed.resume_wait,
+            resume_runner, sleep, stream,
+        )
+        final = resumes[-1] if resumes else archive
+        state = overall(outcomes(final))
+        if state == PENDING:
+            # Printed before the per-model records so the summary stays the last line.
+            pending = [target for target, outcome in outcomes(final).items() if outcome == PENDING]
+            print(json.dumps({
+                "event": "resume",
+                "reason": "receipts still pending after bounded look-ups",
+                "pending": pending,
+                "command": resume_command(config_path, pending),
+                "note": "re-run only this command later; it looks up saved hashes and never re-sends",
+            }, sort_keys=True), file=stream)
+        registered = render_results(archive, preflight_seconds, stream, resumes=resumes)
+        if state == COMPLETED and registered and final.exit_code == 0:
+            return 0
+        return EXIT_CODES[state] if state != COMPLETED else 1
     except (ConfigError, E2EError, ValueError, Refusal) as exc:
         print(f"e2e error: {diagnostic(exc, config)}", file=sys.stderr)
         return 2
@@ -481,5 +711,7 @@ if __name__ == "__main__":
 __all__ = [
     "ArchiveResult", "CALIBRATION_CHAIN_ID", "E2EError", "LimitError", "MIN_DISCOVERY_LIMIT",
     "MODELS", "MIN_PIECE_BYTES", "PreflightError", "SEPOLIA_CHAIN_ID", "TestModel",
-    "archiver_send", "check_chains", "check_limits", "diagnostic", "modelhub_previewer", "render_results", "rpc_chain_id", "run", "validate_previews",
+    "archiver_resume", "archiver_send", "check_chains", "classify", "outcomes", "overall",
+    "resume_command", "resume_pending", "BLOCKED", "BUDGET_STOP", "COMPLETED", "EXIT_CODES",
+    "FAILED", "PENDING", "check_limits", "diagnostic", "modelhub_previewer", "render_results", "rpc_chain_id", "run", "validate_previews",
 ]
