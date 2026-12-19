@@ -20,8 +20,10 @@ from ..state import StateStore
 def _verified(expected: Path, written: Path | None, digest: str | None) -> bool:
     try:
         return (
-            written is not None and written.resolve() == expected
-            and expected.is_file() and expected.stat().st_size > 0
+            # Compare resolved paths on both sides: temporary and data folders
+            # are often reached through a symlink (macOS /var -> /private/var).
+            written is not None and written.resolve() == expected.resolve()
+            and not expected.is_symlink() and expected.is_file() and expected.stat().st_size > 0
             and hashlib.sha256(expected.read_bytes()).hexdigest() == digest
         )
     except OSError:
@@ -81,9 +83,10 @@ class TorrentStep:
             manifest, result.written_manifest, result.written_manifest_sha256
         ):
             raise ArchiverError("missing torrents or invalid torrent manifest")
+        resolved = directory.resolve()
         for item in result.torrents:
             path = item.torrent
-            if (path.resolve().parent != directory or path.is_symlink()
+            if (path.resolve().parent != resolved or path.is_symlink()
                     or path.suffix != ".torrent" or not path.is_file() or not path.stat().st_size):
                 raise ArchiverError("missing or unsafe torrent file")
         if self.config.seeding.enabled:

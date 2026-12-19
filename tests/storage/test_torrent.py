@@ -99,3 +99,22 @@ class TorrentTests(StorageCase):
             with self.assertRaises(ArchiverError):
                 self.step.run(self.row, True)
         self.assertFalse(self.watch.exists())
+
+    def test_data_dir_reached_through_symlink_is_accepted(self):
+        # The CLI reports resolved or unresolved paths; macOS temp and data folders
+        # sit behind /var -> /private/var. Both sides are compared resolved.
+        alias = self.dir / "alias"
+        alias.symlink_to(self.dir, target_is_directory=True)
+        self.step.root_of = lambda row: alias / "revision"
+        self.queue(self.body)
+        row = self.step.run(self.row, True)
+        self.assertEqual((row.stage, row.info_hash), (Stage.TORRENT, self.info))
+        self.assertTrue((self.watch / f"{self.info}.torrent").is_file())
+
+    def test_torrent_outside_output_folder_is_refused(self):
+        stray = self.dir / "stray.torrent"
+        stray.write_bytes(b"x")
+        self.queue(dict(self.body, torrents=[dict(self.item, torrent=str(stray))]))
+        with self.assertRaises(ArchiverError):
+            self.step.run(self.row, True)
+        self.assertEqual(self.store.get(self.row.repo, self.row.hf_commit), self.row)
