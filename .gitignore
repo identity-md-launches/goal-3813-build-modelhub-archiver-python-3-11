@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.eggs/
+build/
+dist/
+.venv/
+venv/
+
+# Tool caches
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+
+# Local archiver state and downloads
+data/
+*.sqlite3
+*.torrent
+.imd-blocked.json
+
+# Local secrets must never be committed
+.env
+*.pem
+*.key
+
+# Scratch space for local experiments
+test/scratch/

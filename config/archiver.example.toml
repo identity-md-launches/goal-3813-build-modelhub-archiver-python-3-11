@@ -1,0 +1,98 @@
+# modelhub-archiver example configuration.
+#
+# Copy this file to a private path, edit it, and pass that path:
+#   modelhub-archiver --config FILE run          plan only (the default)
+#   modelhub-archiver --config FILE run --send   spend, within the budgets below
+#
+# This file holds no private key. Signing happens in the wallet behind each
+# wallet_rpc_url, the same way modelhub-cli signs with --rpc-url.
+# Values starting with REPLACE- are placeholders; the archiver refuses to send
+# while one is still in place.
+#
+# Units: money and gas are integers in base units (USDFC: 18 decimals; ETH gas:
+# wei). Sizes are integer bytes. Times are UTC.
+
+[discovery]
+# Hugging Face model listing (GET /api/models), sorted by downloads, descending.
+hf_api_url = "https://huggingface.co/api/models"
+sort = "downloads"
+# Models considered per run.
+limit = 20
+# A model needs at least one of these pipeline tags. An empty list accepts any.
+pipeline_tags = ["text-generation"]
+# Skip models with fewer downloads than this.
+min_downloads = 10000
+# Skip repositories whose total size exceeds this many bytes (50 GiB).
+max_bytes_per_repo = 53687091200
+
+[paths]
+# Downloads, .torrent files and pin bundles. Kept while seeding is enabled.
+data_dir = "/var/lib/modelhub-archiver/data"
+# SQLite state: one row per (repo, HF commit).
+database = "/var/lib/modelhub-archiver/state.sqlite3"
+# One repo id per line (owner/name). Honoured before any download; takedowns stop re-archiving.
+denylist = "/etc/modelhub-archiver/denylist.txt"
+# Each .torrent is copied here for an external seeding client to pick up.
+watch_dir = "/var/lib/modelhub-archiver/watch"
+
+[torrent]
+# Trackers passed to `torrent create`.
+trackers = [
+    "udp://tracker.opentrackr.org:1337/announce",
+]
+
+[seeding]
+# true: a seeding client serves the watch_dir torrents, and local files are kept.
+# false: local files are deleted after a verified upload.
+enabled = false
+
+[cli]
+# The modelhub program from the pinned modelhub-cli commit (needs Node 20+ for its bridge).
+command = "modelhub"
+# Upper bound for one modelhub call, in seconds.
+timeout_seconds = 86400
+
+[filecoin]
+# Filecoin calibration network. Mainnet is out of scope.
+network = "calibration"
+# Uploads in parallel: `filecoin upload --send --parallel`.
+parallel = 4
+# `filecoin upload --https-mirrors`.
+https_mirrors = true
+# false: never pass --fund. true: fund only while the budgets below allow it.
+fund = false
+
+[pin]
+# "kubo" uploads with `pin --provider ipfs`; "pinata" uses pinFileToIPFS with cidVersion 1.
+provider = "kubo"
+kubo_api_url = "http://127.0.0.1:5001"
+pinata_api_url = "https://api.pinata.cloud"
+# Pinata JWT: read from this environment variable at run time. Never stored in this file.
+pinata_jwt_env = "PINATA_JWT"
+
+[chains.calibration]
+# Filecoin signing and payments on calibration.
+wallet_rpc_url = "REPLACE-WITH-CALIBRATION-WALLET-RPC-URL"
+read_rpc_url = "REPLACE-WITH-CALIBRATION-READ-RPC-URL"
+sender_address = "REPLACE-WITH-CALIBRATION-SENDER-ADDRESS"
+
+[chains.sepolia]
+# Registry transactions on Sepolia.
+wallet_rpc_url = "REPLACE-WITH-SEPOLIA-WALLET-RPC-URL"
+read_rpc_url = "REPLACE-WITH-SEPOLIA-READ-RPC-URL"
+sender_address = "REPLACE-WITH-SEPOLIA-SENDER-ADDRESS"
+# Registry contract whose repoIdOf and headOf are read with the CLI's pinned ABI.
+registry_address = "REPLACE-WITH-REGISTRY-CONTRACT-ADDRESS"
+# Relation given to `repo create` when a slug is absent from the registry.
+relation = "BASE"
+
+[budgets]
+# Stop cleanly once a budget is reached. Each is checked before the spend it guards.
+# USDFC spent per UTC month, base units (5 USDFC).
+usdfc_per_month = 5_000_000_000_000_000_000
+# ETH gas spent per UTC day, wei (0.01 ETH).
+eth_gas_per_day = 10_000_000_000_000_000
+# Bytes uploaded per UTC day (50 GiB).
+bytes_per_day = 53687091200
+# Local disk high-water mark for data_dir, bytes (200 GiB).
+disk_high_water_bytes = 214748364800

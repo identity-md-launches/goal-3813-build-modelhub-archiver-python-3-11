@@ -1,0 +1,12 @@
+[Unit]
+Description=Run modelhub-archiver once a day
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 UTC
+RandomizedDelaySec=900
+# Run a missed pass at the next boot. Budgets are per UTC day, so a late pass is safe.
+Persistent=true
+Unit=modelhub-archiver.service
+
+[Install]
+WantedBy=timers.target

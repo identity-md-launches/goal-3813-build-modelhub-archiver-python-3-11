@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "modelhub-archiver"
+version = "0.1.0"
+description = "Mirrors popular open Hugging Face models into the non-KYC model hub, using modelhub-cli for every step."
+requires-python = ">=3.11"
+# modelhub-cli is not listed here: it is installed from the pinned commit, see the Dockerfile and README.
+dependencies = [
+    "web3>=6",
+]
+
+[project.scripts]
+modelhub-archiver = "modelhub_archiver.app:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+modelhub_archiver = ["py.typed"]
+
+[tool.mypy]
+strict = true
+mypy_path = "src"
+files = ["src"]
+
+# Only the two third-party packages without type stubs may be missing.
+[[tool.mypy.overrides]]
+module = ["web3", "web3.*", "modelhub_cli", "modelhub_cli.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

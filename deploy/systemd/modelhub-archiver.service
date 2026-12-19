@@ -1,0 +1,18 @@
+[Unit]
+Description=modelhub-archiver: mirror popular open models into the model hub
+Documentation=file:///opt/modelhub-archiver/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# One pass per start; the timer starts it again. A new pass never overlaps an old one.
+Type=oneshot
+User=modelhub-archiver
+Group=modelhub-archiver
+StateDirectory=modelhub-archiver
+ExecStart=/usr/local/bin/modelhub-archiver --config /etc/modelhub-archiver/archiver.toml run --send
+# A crashed pass resumes from the SQLite state on the next start.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/modelhub-archiver
