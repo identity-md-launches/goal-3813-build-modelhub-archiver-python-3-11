@@ -182,6 +182,27 @@ class IngestTests(TestCase):
             self.step.run(row, True)
         self.assertEqual(self.store.get(REPO, A), row)
 
+    def test_adapter_result_commit_is_checked_at_ingest_boundary(self) -> None:
+        row = self.plan()
+        root = revision_dir(self.data, row)
+        # The command parser normally enforces this. This test documents the
+        # ingest step's invariant for alternate/fake adapters as well.
+        from unittest.mock import patch
+        from modelhub_archiver.modelhub.commands import HfDownload
+
+        original = HfDownload(**{
+            "repo": REPO, "revision": "main", "commit": B, "license": "mit",
+            "gated": False, "slug": "archive/org/model", "source": "source",
+            "files": 1, "total_bytes": 10, "builds": (), "out_dir": root / "files",
+            "manifest": root / "manifest.json", "manifest_sha256": "d" * 64,
+            "fetched": 1, "kept": 0, "hf_sha256_matched": 1,
+            "blob_id_matched": 0, "ignored_local_files": (),
+        })
+        with patch("modelhub_archiver.ingest.download.hf_import_download", return_value=original):
+            with self.assertRaises(ArchiverError):
+                self.step.run(row, True)
+        self.assertEqual(self.store.get(REPO, A), row)
+
     def test_hash_refusal(self) -> None:
         row = self.plan()
         self.cli.queue(["hf"], CliResult(1, None, "error: file does not match Hugging Face's hash"))

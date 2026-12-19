@@ -83,6 +83,8 @@ class DownloadStep:
             with self.store.transaction():
                 self.ledger.release(ref)
                 return self.store.mark_refused(row, exc.reason)
+        if result.commit != row.hf_commit:
+            raise ArchiverError("CLI returned a different commit than the pinned revision")
         if (result.repo.casefold() != row.repo.casefold() or result.out_dir.resolve() != files
                 or result.manifest.resolve() != manifest):
             raise ArchiverError("CLI returned a different repository or download path")
