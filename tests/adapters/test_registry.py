@@ -144,7 +144,8 @@ class RegistryTests(TestCase):
         self.eth.receipts[TX] = {"blockNumber": 7, "status": 1, "gasUsed": 90_000,
                                  "effectiveGasPrice": 4_000_000_000}
         self.assertEqual(self.chain.receipt(TX), Receipt(
-            1, 90_000, 4_000_000_000, datetime(2026, 1, 1, tzinfo=UTC)))
+            1, 90_000, 4_000_000_000, datetime(2026, 1, 1, tzinfo=UTC),
+            chain_id=SEPOLIA_CHAIN_ID, block_number=7))
         self.eth.receipts[TX] = {"blockNumber": 7, "status": 0, "gasUsed": "0x10"}
         self.eth.transactions[TX] = {"gasPrice": 9}
         found = self.chain.receipt(TX)

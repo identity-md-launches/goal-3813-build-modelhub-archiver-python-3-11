@@ -1,12 +1,11 @@
 """Durable checkpoints survive an app restart without replaying completed work."""
 
 from modelhub_archiver.core.model import Stage
-from modelhub_archiver.core.ports import Receipt
 from modelhub_archiver.state import Budget
 
 from .support import (
     A, CID, CREATE_COST, CREATE_TX, INFO, PIECE, PUSH_COST, PUSH_TX, REPO, SIZE,
-    Crash, ScenarioCase,
+    Crash, ScenarioCase, push_receipt,
 )
 
 
@@ -69,7 +68,7 @@ class ResumeAfterCrashScenarios(ScenarioCase):
         self.assertEqual(self.row()["stage"], "pinned")
         self.assertEqual(self.row()["status"], "active")
         self.assertEqual(self.budget(Budget.GAS)["reserved"], str(PUSH_COST))
-        self.chain.queue("receipt", Receipt(1, 20, 3, self.clock.instant), PUSH_TX)
+        self.chain.queue("receipt", push_receipt(self.clock.instant), PUSH_TX)
         before = list(self.args())
         self.assert_done(self.invoke("run", "--send", "--limit", "0"))
         self.assertEqual(self.args(), before)
@@ -90,7 +89,7 @@ class ResumeAfterCrashScenarios(ScenarioCase):
         before = list(self.args())
         # One pending read, then a confirmed receipt on a later invocation.
         self.assertEqual(self.invoke("run", "--send", "--limit", "0").json()["blocked"], 1)
-        self.chain.queue("receipt", Receipt(1, 20, 3, self.clock.instant), PUSH_TX)
+        self.chain.queue("receipt", push_receipt(self.clock.instant), PUSH_TX)
         self.assert_done(self.invoke("run", "--send", "--limit", "0"))
         self.assertEqual(self.args(), before)
         self.assertEqual(self.row(REPO, A)["gas_wei"], CREATE_COST + PUSH_COST)

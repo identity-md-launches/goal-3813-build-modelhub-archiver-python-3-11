@@ -10,14 +10,14 @@ from unittest import TestCase
 
 from modelhub_archiver.core.config import Budgets, Calibration, Sepolia, load_config
 from modelhub_archiver.core.model import Row
-from modelhub_archiver.core.ports import CliResult, Receipt
+from modelhub_archiver.core.ports import CliResult
 from modelhub_archiver.ingest import revision_dir
 from modelhub_archiver.modelhub.commands import ZERO_BYTES32
 from modelhub_archiver.pipeline import Engine, Ports, build_engine_from
 from tests.calibration.fakes import FakeCalibration
 from modelhub_archiver.testing.fakes import (
     FakeBundlePublisher, FakeCliRunner, FakeClock, FakeDenylist, FakeDisk,
-    FakeHubClient, FakeRegistryChain,
+    FakeHubClient, FakeRegistryChain, commit_pushed, registry_receipt, repo_created,
 )
 
 NOW = datetime(2026, 12, 19, 12, tzinfo=UTC)
@@ -162,13 +162,17 @@ class PipelineCase(TestCase):
         else:
             self.chain.queue("repo_id_of", REPO_ID, slug)
             self.chain.queue("estimate_fee_wei", 1000)
-            self.chain.queue("receipt", Receipt(1, 10, 3, NOW), CREATE_TX)
+            self.chain.queue("receipt", registry_receipt(
+                1, 10, 3, NOW, sender=SENDER, registry=REGISTRY,
+                events=[repo_created(REGISTRY, REPO_ID, SENDER, slug)]), CREATE_TX)
             self.cli.queue(["repo", "create"], CliResult(0, dict(
                 sent=True, method="createRepo", to=REGISTRY, txHash=CREATE_TX, repoId=REPO_ID), ""))
         self.chain.queue("head_of", parent, REPO_ID)
         self.chain.queue("head_of", head, REPO_ID)
         self.chain.queue("estimate_fee_wei", 1000)
-        self.chain.queue("receipt", Receipt(1, 20, 3, NOW), tx)
+        self.chain.queue("receipt", registry_receipt(
+            1, 20, 3, NOW, sender=SENDER, registry=REGISTRY,
+            events=[commit_pushed(REGISTRY, REPO_ID, head, parent, SENDER, CID)]), tx)
         self.cli.queue(["commit", "push"], CliResult(0, dict(
             sent=True, method="pushCommit", to=REGISTRY, txHash=tx), ""))
 

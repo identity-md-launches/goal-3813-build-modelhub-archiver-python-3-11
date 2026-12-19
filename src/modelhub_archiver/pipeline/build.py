@@ -135,7 +135,7 @@ def build_engine_from(config: Config, ports: Ports) -> Engine:
         return Engine(
             config, store, ports.hub, cli, ports.denylist,
             (download, torrent, filecoin, pin, registry), ledger=ledger,
-            settle=Recovery(store, ledger, ports.chain),
+            settle=Recovery(store, ledger, ports.chain, registry),
         )
     except BaseException:
         store.close()

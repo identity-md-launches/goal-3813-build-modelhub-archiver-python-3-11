@@ -15,8 +15,12 @@ from typing import NamedTuple, cast
 from ..core.model import Row, Stage
 from ..core.ports import (
     BundlePublisher, CliResult, CliRunner, Clock, Denylist, Disk, HubClient,
-    Model, Receipt, RegistryChain, Revision, Step,
+    Model, Receipt, RegistryChain, RegistryEvent, Revision, Step,
 )
+
+#: Sepolia, the only chain registry receipts are accepted from.
+SEPOLIA_CHAIN_ID = 11155111
+_ZERO32 = "0x" + "00" * 32
 
 
 class Call(NamedTuple):
@@ -125,3 +129,35 @@ class FakeStep(_Methods, Step):
 
     def run(self, row: Row, send: bool) -> Row:
         return cast(Row, self._call("run", row, send))
+
+
+# -- registry receipt evidence ---------------------------------------------------------
+
+def repo_created(registry: str, repo_id: str, owner: str, slug: str, *,
+                 base_repo_id: str = _ZERO32, relation: int = 0,
+                 log_index: int = 0) -> RegistryEvent:
+    """A decoded ``RepoCreated`` log as Web3RegistryChain returns it (BASE = 0)."""
+    return RegistryEvent("RepoCreated", registry.lower(), {
+        "repoId": repo_id.lower(), "owner": owner.lower(), "baseRepoId": base_repo_id.lower(),
+        "relation": relation, "slug": slug,
+    }, log_index)
+
+
+def commit_pushed(registry: str, repo_id: str, commit: str, parent: str, author: str,
+                  cid: str, *, index: int = 0, log_index: int = 0) -> RegistryEvent:
+    """A decoded ``CommitPushed`` log as Web3RegistryChain returns it."""
+    return RegistryEvent("CommitPushed", registry.lower(), {
+        "repoId": repo_id.lower(), "commitHash": commit.lower(), "parentHash": parent.lower(),
+        "author": author.lower(), "index": index, "timestamp": 0, "manifestCID": cid,
+        "changelogURI": "",
+    }, log_index)
+
+
+def registry_receipt(status: int, gas_used: int, price: int, at: datetime, *,
+                     sender: str, registry: str, events: Sequence[RegistryEvent] = (),
+                     chain_id: int | None = SEPOLIA_CHAIN_ID, to: str | None = None,
+                     block_number: int = 1) -> Receipt:
+    """A mined registry receipt carrying verification evidence; ``to`` defaults to
+    the registry."""
+    return Receipt(status, gas_used, price, at, chain_id, sender.lower(),
+                   (to or registry).lower(), registry.lower(), tuple(events), block_number)

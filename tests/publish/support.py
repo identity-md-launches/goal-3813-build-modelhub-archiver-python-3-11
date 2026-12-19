@@ -11,6 +11,7 @@ from modelhub_archiver.core.config import Budgets
 from modelhub_archiver.core.model import Row, Stage
 from modelhub_archiver.core.ports import CliResult, Receipt
 from modelhub_archiver.state import BudgetLedger, StateStore
+from modelhub_archiver.testing.fakes import commit_pushed, registry_receipt, repo_created
 
 NOW = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
 COMMIT = "a" * 40
@@ -38,8 +39,27 @@ def fail(message: str, code: int = 2) -> CliResult:
     return CliResult(code, None, f"error: {message}")
 
 
+ZERO = "0x" + "00" * 32
+SLUG = "archive/owner/name"
+
+
 def receipt(status: int = 1, gas: int = 100, price: int = 7) -> Receipt:
+    """A mined receipt without any registry evidence."""
     return Receipt(status, gas, price, NOW)
+
+
+def created(status: int = 1, gas: int = 100, price: int = 7, *, slug: str = SLUG,
+            repo_id: str = REPO_ID) -> Receipt:
+    """A createRepo receipt with its RepoCreated event."""
+    return registry_receipt(status, gas, price, NOW, sender=SENDER, registry=REGISTRY,
+                            events=[repo_created(REGISTRY, repo_id, SENDER, slug)])
+
+
+def pushed(parent: str = ZERO, commit: str = HEAD1, status: int = 1, gas: int = 100,
+           price: int = 7, *, cid: str = CID, repo_id: str = REPO_ID) -> Receipt:
+    """A pushCommit receipt with its CommitPushed event."""
+    return registry_receipt(status, gas, price, NOW, sender=SENDER, registry=REGISTRY,
+                            events=[commit_pushed(REGISTRY, repo_id, commit, parent, SENDER, cid)])
 
 
 def create_reply(tx: str = TX1) -> CliResult:

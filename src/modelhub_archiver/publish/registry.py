@@ -4,29 +4,48 @@ Order of work for one row:
 
 1. Re-check the denylist and takedown tombstones (a hit marks the row DENIED).
 2. Read ``repo_id_of(slug)`` and ``repo_exists``; when absent, ``repo create --relation
-   BASE --send`` and wait for its receipt.
-3. ``commit push`` with the current ``head_of`` as parent and the pinned bundle CID.
+   BASE --send``, wait for its receipt and verify it.
+3. Re-check the denylist and tombstones after a create (a hit stops before the push).
+4. Re-read ``head_of`` as the parent and ``commit push`` the pinned bundle CID, then
+   wait for its receipt and verify it.
 
 Every send first reserves ``estimate_fee_wei(gas_limit)`` in the gas-per-day budget and,
 with ``require_balance``, refuses unless the sender's balance covers it and lies within
-what is left of that budget. Before sending an intent event is written; the tx hash is
-saved as an event right after the CLI returns it, before waiting. A receipt settles the
-reservation with gas used x effective gas price, a revert included.
+what is left of that budget. Before sending an intent event is written with the
+authorisation context (chain, sender, registry, repo id, slug or parent and CID); the tx
+hash is saved as an event right after the CLI returns it, before waiting. A receipt
+settles the reservation once, with gas used x effective gas price, a revert included,
+in the receipt's UTC day.
 
-On restart: a saved hash is looked up, never re-sent; an intent with no hash (the send's
-outcome is unknown) blocks the row; a head already equal to the head recorded after our
-successful push is done without a transaction. Events use stages ``registry.create``,
-``registry.push`` and ``registry.head`` with JSON details.
+Verification (one path for fresh sends, pending hashes and recovery): a mined receipt
+counts only when it was served by Sepolia, signed by the configured sender, sent to the
+registry the reader is bound to (and to the configured one, when set), and carries
+exactly one event of that registry decoded with the CLI's pinned ModelRegistry ABI:
+
+* ``RepoCreated``: repoId (= repoIdOf(slug)), owner = sender, baseRepoId = 0, relation
+  BASE, slug = ``archive/<owner>/<name>``;
+* ``CommitPushed``: repoId, parentHash = the parent saved in the intent, author = sender,
+  manifestCID = the row's verified bundle CID; its commitHash is stored.
+
+The result is a ``registry.verify`` event (``verified`` with the evidence, or
+``unverified`` with the reason). Missing or mismatched evidence blocks the row; a retry
+looks the same receipt up again and never re-sends. A verified push is final: it is
+never replayed, even after the head moved. Events use stages ``registry.create``,
+``registry.push`` (outcomes sent/mined/reverted/failed with ref, tx and cost),
+``registry.verify`` and ``registry.head`` with JSON details.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Callable
-from typing import NamedTuple
+from dataclasses import dataclass
+from datetime import datetime
+from typing import NamedTuple, NoReturn
 
-from ..core.errors import AmbiguousOutcome, BudgetReached
+from ..core.errors import AmbiguousOutcome, ArchiverError, BudgetReached
 from ..core.model import Row, Stage, Status
 from ..core.ports import CliRunner, Denylist, Receipt, RegistryChain, Step
 from ..modelhub.commands import (
@@ -36,17 +55,28 @@ from ..state.budgets import Budget, BudgetLedger
 from ..state.store import EVENT_INTENT, Event, StateStore
 
 __all__ = [
-    "CREATE", "HEAD", "PUSH", "PendingReceipt", "RegistryStep", "Reverted",
-    "DEFAULT_CREATE_GAS", "DEFAULT_PUSH_GAS",
+    "CREATE", "HEAD", "PUSH", "VERIFY", "PendingReceipt", "RegistryStep", "Reverted",
+    "Unverified", "DEFAULT_CREATE_GAS", "DEFAULT_PUSH_GAS", "SEPOLIA_CHAIN_ID",
+    "settle_receipt",
 ]
 
 CREATE = "registry.create"
 PUSH = "registry.push"
 HEAD = "registry.head"
+VERIFY = "registry.verify"
 SENT = "sent"
 MINED = "mined"
 REVERTED = "reverted"
 FAILED = "failed"
+VERIFIED = "verified"
+UNVERIFIED = "unverified"
+
+SEPOLIA_CHAIN_ID = 11155111
+#: ``RELATIONS.index("BASE")`` in modelhub_cli.registry.
+BASE_RELATION = 0
+_EVENT_OF = {CREATE: "RepoCreated", PUSH: "CommitPushed"}
+_ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
+_BYTES32 = re.compile(r"0x[0-9a-f]{64}")
 
 #: Gas limits used to estimate fees (the manual run's push used about 1.15M gas).
 DEFAULT_CREATE_GAS = 600_000
@@ -61,14 +91,59 @@ class Reverted(Exception):
     """A transaction was mined with status 0."""
 
 
+class Unverified(Exception):
+    """A mined registry write lacks the expected receipt evidence, or contradicts it.
+    The row stays blocked for reconciliation; nothing is re-sent."""
+
+
+class _Denied(Exception):
+    """The repo was denylisted or taken down between two registry writes."""
+
+
 class _Phase(NamedTuple):
-    """What the event log says about one send phase."""
+    """What the event log says about the latest send attempt of one phase."""
 
     tx: str | None
     ref: str | None
     parent: str | None
     unknown: bool
     mined: bool
+    context: dict[str, object]
+
+
+_NO_PHASE = _Phase(None, None, None, False, False, {})
+
+
+@dataclass(frozen=True)
+class _ReceiptClock:
+    at: datetime
+
+    def now(self) -> datetime:
+        return self.at
+
+
+def settle_receipt(store: StateStore, ledger: BudgetLedger, row: Row, stage: str,
+                   tx: str, ref: str | None, receipt: Receipt) -> None:
+    """Charge a mined receipt's gas once (a revert included) and log mined/reverted.
+
+    The open reservation, if any, is settled in the receipt's UTC day; ledger and
+    event are written in one transaction. A tx already settled is left alone.
+    """
+    cost = receipt.gas_used * receipt.effective_gas_price
+    if receipt.status not in (0, 1) or cost < 0:
+        raise ArchiverError("invalid transaction receipt")
+    with store.transaction():
+        if _settled(store.events(row.repo, row.hf_commit), stage, tx) is not None:
+            return
+        if ref is not None:
+            held = ledger.get(ref)
+            if held is not None and held.state == "open":
+                BudgetLedger(store, ledger.budgets,
+                             _ReceiptClock(receipt.block_time)).settle(ref, cost)
+        now = store.now()
+        store.log_event(row.repo, row.hf_commit, stage, now, now,
+                        MINED if receipt.status == 1 else REVERTED,
+                        json.dumps({"ref": ref, "tx": tx, "cost": cost}))
 
 
 class RegistryStep(Step):
@@ -90,6 +165,7 @@ class RegistryStep(Step):
         sleep: Callable[[float], None] = time.sleep,
         poll_seconds: float = 6.0,
         max_polls: int = 100,
+        chain_id: int = SEPOLIA_CHAIN_ID,
     ) -> None:
         self._store = store
         self._ledger = ledger
@@ -106,6 +182,7 @@ class RegistryStep(Step):
         self._sleep = sleep
         self._poll = poll_seconds
         self._max_polls = max_polls
+        self._chain_id = chain_id
 
     @property
     def from_stage(self) -> Stage:
@@ -116,81 +193,179 @@ class RegistryStep(Step):
     def run(self, row: Row, send: bool) -> Row:
         if row.stage is not Stage.PINNED or row.status is not Status.ACTIVE:
             return row
-        if self._denylist.is_denied(row.repo):
-            return self._store.mark_denied(row, "denylisted before registry")
-        if self._store.has_tombstone(row.repo):
-            return self._store.mark_denied(row, "taken down before registry")
+        reason = self._denial(row)
+        if reason is not None:
+            return self._store.mark_denied(row, f"{reason} before registry")
         if row.bundle_cid is None:
             return self._store.set_error(row, "pinned row has no bundle CID")
         if not send:
             return row
-        try:
-            return self._register(row, row.bundle_cid)
-        except PendingReceipt as exc:
-            return self._store.set_error(row, str(exc), Status.ACTIVE)
-        except AmbiguousOutcome as exc:
-            return self._store.mark_blocked(row, f"unknown outcome: {exc}")
-        except Reverted as exc:
-            return self._store.set_error(row, str(exc))
-        except CliFailure as exc:
-            return self._store.set_error(row, str(exc))
+        return self._guarded(row, lambda: self._register(row, row.bundle_cid or ""))[0]
+
+    def reconcile(self, row: Row) -> tuple[Row, bool]:
+        """Settle and verify saved registry hashes without sending anything.
+
+        Used by recovery before a run: one receipt look-up per saved hash, through the
+        same verification as a fresh send. Returns (row, ready to drive). A verified
+        push registers the row; pending, reverted and unverified writes are not ready.
+        """
+        if row.stage is not Stage.PINNED:
+            return row, True
+        if not row.bundle_cid:
+            raise ArchiverError("pinned row has no verified bundle CID")
+        cid = row.bundle_cid
+
+        def work() -> Row:
+            pushed = self._evidence(row, PUSH)
+            if pushed is None:
+                create = self._phase(row, CREATE)
+                if create.unknown:
+                    raise AmbiguousOutcome(f"{CREATE}: intent has no saved transaction hash")
+                if create.tx is not None and self._evidence(row, CREATE) is None:
+                    self._confirm(row, CREATE, create, self._create_expect(row, create, None),
+                                  polls=1)
+                push = self._phase(row, PUSH)
+                if push.unknown:
+                    raise AmbiguousOutcome(f"{PUSH}: intent has no saved transaction hash")
+                if push.tx is None:
+                    return row
+                repo_id = self._push_repo(row, push, None)
+                pushed = self._confirm(row, PUSH, push, (repo_id, push.parent, cid), polls=1)
+                self._record_head(row, pushed, read_head=False)
+            return self._finish(row)
+
+        current, ok = self._guarded(row, work, raise_ambiguous=True)
+        return current, ok and current.status is Status.ACTIVE
 
     # -- flow -----------------------------------------------------------------------
 
-    def _register(self, row: Row, cid: str) -> Row:
-        repo_id = self._chain.repo_id_of(row.slug)
-        create_tx = self._ensure_repo(row, repo_id)
-        if create_tx is not None or repo_id == ZERO_BYTES32:
-            repo_id = self._chain.repo_id_of(row.slug)
-        push_tx = self._push(row, repo_id, cid)
-        return self._store.advance(row, Stage.REGISTERED, {
-            "repo_create_tx": create_tx,
-            "commit_push_tx": push_tx,
-            "gas_wei": row.gas_wei + self._spent(row),
-        })
+    def _guarded(self, row: Row, work: Callable[[], Row],
+                 raise_ambiguous: bool = False) -> tuple[Row, bool]:
+        try:
+            return work(), True
+        except PendingReceipt as exc:
+            return self._store.set_error(row, str(exc), Status.ACTIVE), False
+        except AmbiguousOutcome as exc:
+            if raise_ambiguous:
+                raise
+            return self._store.mark_blocked(row, f"unknown outcome: {exc}"), False
+        except Unverified as exc:
+            return self._store.mark_blocked(row, f"unverified registry write: {exc}"), False
+        except _Denied as exc:
+            return self._store.mark_denied(row, str(exc)), False
+        except Reverted as exc:
+            return self._store.set_error(row, str(exc)), False
+        except CliFailure as exc:
+            return self._store.set_error(row, str(exc)), False
 
-    def _ensure_repo(self, row: Row, repo_id: str) -> str | None:
+    def _register(self, row: Row, cid: str) -> Row:
+        if self._evidence(row, PUSH) is not None:
+            # A verified push is final, wherever the head is now: never replay it.
+            return self._finish(row)
+        repo_id = self._chain.repo_id_of(row.slug)
+        create_tx, created = self._ensure_repo(row, repo_id)
+        if create_tx is not None or repo_id == ZERO_BYTES32:
+            current = self._chain.repo_id_of(row.slug)
+            if created is not None and current not in (created, ZERO_BYTES32):
+                raise Unverified(f"repoIdOf({row.slug}) is not the RepoCreated repoId")
+            repo_id = created or current
+            if repo_id == ZERO_BYTES32:
+                raise Unverified(f"no repo id for {row.slug} after create")
+        if create_tx is not None:
+            reason = self._denial(row)
+            if reason is not None:
+                raise _Denied(f"{reason} after repo create; push not sent")
+        pushed = self._push(row, repo_id, cid)
+        self._record_head(row, pushed)
+        return self._finish(row)
+
+    def _ensure_repo(self, row: Row, repo_id: str) -> tuple[str | None, str | None]:
+        """(create tx, verified repo id) when we created the repo, else (None, None)."""
+        done = self._evidence(row, CREATE)
+        if done is not None:
+            return _opt(done.get("tx")), _opt(done.get("repo_id"))
         phase = self._phase(row, CREATE)
         if phase.unknown:
             raise AmbiguousOutcome("repo create was sent but no tx hash was saved")
-        if phase.tx is not None:
-            if not phase.mined:
-                self._settle(row, CREATE, phase.tx, phase.ref)
-            return phase.tx
-        if repo_id != ZERO_BYTES32 and self._chain.repo_exists(repo_id):
-            return None
+        if phase.tx is None:
+            if repo_id != ZERO_BYTES32 and self._chain.repo_exists(repo_id):
+                return None, None
 
-        def send() -> RegistryTx:
-            return repo_create_send(self._runner, row.slug, rpc_url=self._rpc_url,
-                                    sender=self._sender, timeout=self._timeout,
-                                    registry=self._registry)
-        return self._send(row, CREATE, self._create_gas, None, send)
+            def send() -> RegistryTx:
+                return repo_create_send(self._runner, row.slug, rpc_url=self._rpc_url,
+                                        sender=self._sender, timeout=self._timeout,
+                                        registry=self._registry)
+            self._send(row, CREATE, self._create_gas, {
+                "parent": None, "repo_id": None if repo_id == ZERO_BYTES32 else repo_id,
+                "slug": row.slug, "relation": "BASE"}, send)
+            phase = self._phase(row, CREATE)
+        evidence = self._confirm(row, CREATE, phase,
+                                 self._create_expect(row, phase, repo_id), self._max_polls)
+        return _opt(evidence.get("tx")), _opt(evidence.get("repo_id"))
 
-    def _push(self, row: Row, repo_id: str, cid: str) -> str | None:
-        recorded = self._recorded_head(row)
-        head = self._chain.head_of(repo_id)
+    def _push(self, row: Row, repo_id: str, cid: str) -> dict[str, object]:
         phase = self._phase(row, PUSH)
-        if recorded is not None and head == recorded:
-            return phase.tx
         if phase.unknown:
             raise AmbiguousOutcome("commit push was sent but no tx hash was saved")
-        if phase.tx is not None and not phase.mined:
-            self._settle(row, PUSH, phase.tx, phase.ref)
-            self._record_head(row, repo_id, phase.tx)
-            return phase.tx
-        parent = head
+        if phase.tx is None:
+            parent = self._chain.head_of(repo_id)   # re-read before each new push
 
-        def send() -> RegistryTx:
-            return commit_push_send(self._runner, repo_id, parent, cid,
-                                    rpc_url=self._rpc_url, sender=self._sender,
-                                    timeout=self._timeout, registry=self._registry)
-        tx = self._send(row, PUSH, self._push_gas, parent, send)
-        self._record_head(row, repo_id, tx)
-        return tx
+            def send() -> RegistryTx:
+                return commit_push_send(self._runner, repo_id, parent, cid,
+                                        rpc_url=self._rpc_url, sender=self._sender,
+                                        timeout=self._timeout, registry=self._registry)
+            self._send(row, PUSH, self._push_gas,
+                       {"parent": parent, "repo_id": repo_id, "cid": cid}, send)
+            phase = self._phase(row, PUSH)
+        expected = self._push_repo(row, phase, repo_id)
+        return self._confirm(row, PUSH, phase, (expected, phase.parent, cid), self._max_polls)
+
+    def _finish(self, row: Row) -> Row:
+        pushed = self._evidence(row, PUSH)
+        if pushed is None:  # pragma: no cover - callers verify first
+            raise Unverified("no verified commit push")
+        created = self._evidence(row, CREATE)
+        return self._store.advance(row, Stage.REGISTERED, {
+            "repo_create_tx": None if created is None else _opt(created.get("tx")),
+            "commit_push_tx": _opt(pushed.get("tx")),
+            "gas_wei": row.gas_wei + self._spent(row),
+        })
+
+    def _denial(self, row: Row) -> str | None:
+        if self._denylist.is_denied(row.repo):
+            return "denylisted"
+        if self._store.has_tombstone(row.repo):
+            return "taken down"
+        return None
+
+    # -- expectations ---------------------------------------------------------------
+
+    def _create_expect(self, row: Row, phase: _Phase, read: str | None) -> tuple[str, ...]:
+        """Every non-zero repo id the create must match: repoIdOf, intent and CLI."""
+        ids = {v for v in (read, _opt(phase.context.get("repo_id")),
+                           _opt(phase.context.get("cli_repo_id")))
+               if v is not None and v != ZERO_BYTES32}
+        if not ids:
+            current = self._chain.repo_id_of(row.slug)
+            if current != ZERO_BYTES32:
+                ids.add(current)
+        return tuple(sorted(i.lower() for i in ids))
+
+    def _push_repo(self, row: Row, phase: _Phase, read: str | None) -> str | None:
+        saved = _opt(phase.context.get("repo_id"))
+        if saved is not None:
+            return saved if read is None or read == saved else None
+        if read is not None:
+            return read
+        created = self._evidence(row, CREATE)
+        if created is not None:
+            return _opt(created.get("repo_id"))
+        current = self._chain.repo_id_of(row.slug)
+        return None if current == ZERO_BYTES32 else current
 
     # -- sending --------------------------------------------------------------------
 
-    def _send(self, row: Row, stage: str, gas_limit: int, parent: str | None,
+    def _send(self, row: Row, stage: str, gas_limit: int, context: dict[str, object],
               action: Callable[[], RegistryTx]) -> str:
         fee = self._chain.estimate_fee_wei(gas_limit)
         attempt = sum(1 for e in self._events(row) if e.stage == stage
@@ -203,8 +378,11 @@ class RegistryStep(Step):
             if balance < fee or balance > left + fee:
                 self._ledger.release(ref)
                 raise BudgetReached(Budget.GAS.value)
-        self._store.log_intent(row.repo, row.hf_commit, stage,
-                               json.dumps({"ref": ref, "parent": parent, "fee": fee}))
+        intent: dict[str, object] = {"ref": ref, "parent": None, "fee": fee}
+        intent.update(context)
+        intent.update({"chain_id": self._chain_id, "sender": self._sender.lower(),
+                       "registry": None if self._registry is None else self._registry.lower()})
+        self._store.log_intent(row.repo, row.hf_commit, stage, json.dumps(intent))
         try:
             result = action()
         except CliFailure as exc:  # nothing was sent
@@ -213,30 +391,107 @@ class RegistryStep(Step):
             raise
         if result.tx_hash is None:
             raise AmbiguousOutcome(f"{stage}: the CLI returned no tx hash")
-        self._event(row, stage, SENT, {"ref": ref, "tx": result.tx_hash})
-        self._settle(row, stage, result.tx_hash, ref)
+        sent: dict[str, object] = {"ref": ref, "tx": result.tx_hash}
+        if result.repo_id is not None:
+            sent["repo_id"] = result.repo_id.lower()
+        self._event(row, stage, SENT, sent)
         return result.tx_hash
 
-    def _settle(self, row: Row, stage: str, tx: str, ref: str | None) -> None:
-        receipt = self._await(tx)
+    def _confirm(self, row: Row, stage: str, phase: _Phase,
+                 expect: tuple[str, ...] | tuple[str | None, str | None, str],
+                 polls: int) -> dict[str, object]:
+        """The one verification path: look the receipt up, charge it once, verify it
+        against the pinned-ABI events and record the outcome."""
+        tx = phase.tx
+        if tx is None:  # pragma: no cover - callers pass a saved hash
+            raise AmbiguousOutcome(f"{stage}: no saved transaction hash")
+        done = self._evidence(row, stage)
+        if done is not None and done.get("tx") == tx:
+            return done
+        receipt = self._await(tx, polls)
         if receipt is None:
+            if _settled(self._events(row), stage, tx) is not None:
+                self._unverified(row, stage, tx, "the mined receipt is no longer available")
             raise PendingReceipt(f"{stage}: no receipt yet for {tx}")
-        cost = receipt.gas_used * receipt.effective_gas_price
-        if ref is not None:
-            held = self._ledger.get(ref)
-            if held is not None and held.state == "open":
-                self._ledger.settle(ref, cost)
-        outcome = MINED if receipt.status == 1 else REVERTED
-        self._event(row, stage, outcome, {"ref": ref, "tx": tx, "cost": cost})
-        if outcome == REVERTED:
+        settle_receipt(self._store, self._ledger, row, stage, tx, phase.ref, receipt)
+        if receipt.status != 1:
             raise Reverted(f"{stage}: {tx} reverted")
+        evidence = self._verify(row, stage, tx, receipt, expect)
+        self._event(row, VERIFY, VERIFIED, evidence)
+        return evidence
 
-    def _await(self, tx: str) -> Receipt | None:
-        for poll in range(self._max_polls):
+    def _unverified(self, row: Row, stage: str, tx: str, reason: str) -> NoReturn:
+        self._event(row, VERIFY, UNVERIFIED, {"phase": stage, "tx": tx, "reason": reason})
+        raise Unverified(f"{stage} {tx}: {reason}")
+
+    def _verify(self, row: Row, stage: str, tx: str, receipt: Receipt,
+                expect: tuple[str, ...] | tuple[str | None, str | None, str]
+                ) -> dict[str, object]:
+        def fail(reason: str) -> NoReturn:
+            self._unverified(row, stage, tx, reason)
+
+        sender = self._sender.lower()
+        registry = (receipt.registry or "").lower()
+        if receipt.chain_id != self._chain_id:
+            fail(f"receipt is not from chain {self._chain_id}")
+        if (receipt.sender or "").lower() != sender:
+            fail("transaction was not signed by the configured sender")
+        if not _ADDRESS.fullmatch(registry):
+            fail("the reader is not bound to a registry address")
+        if (self._registry is not None and _ADDRESS.fullmatch(self._registry)
+                and self._registry.lower() != registry):
+            fail("the reader's registry is not the configured registry")
+        if (receipt.to or "").lower() != registry:
+            fail("transaction was not sent to the registry")
+        name = _EVENT_OF[stage]
+        found = [e for e in receipt.events
+                 if e.name == name and e.address.lower() == registry]
+        if len(found) != 1:
+            fail(f"expected one {name} event of the registry, found {len(found)}")
+        args = found[0].args
+        evidence: dict[str, object] = {
+            "phase": stage, "tx": tx, "chain_id": receipt.chain_id, "sender": sender,
+            "registry": registry, "block": receipt.block_number,
+        }
+        repo_id = _hex(args.get("repoId"))
+        if stage == CREATE:
+            if repo_id is None or repo_id == ZERO_BYTES32 or not expect \
+                    or any(repo_id != e for e in expect if e is not None):
+                fail("RepoCreated repoId is not repoIdOf(slug)")
+            if _addr(args.get("owner")) != sender:
+                fail("RepoCreated owner is not the sender")
+            if _hex(args.get("baseRepoId")) != ZERO_BYTES32:
+                fail("RepoCreated baseRepoId is not zero")
+            relation = args.get("relation")
+            if type(relation) is not int or relation != BASE_RELATION:
+                fail("RepoCreated relation is not BASE")
+            if args.get("slug") != row.slug:
+                fail("RepoCreated slug differs")
+            evidence.update({"repo_id": repo_id, "slug": row.slug, "relation": "BASE",
+                             "owner": sender})
+            return evidence
+        expected_repo, parent, cid = expect[0], expect[1], expect[2]
+        if expected_repo is None or repo_id != expected_repo.lower():
+            fail("CommitPushed repoId differs from the pushed repo")
+        if parent is None or _hex(args.get("parentHash")) != parent.lower():
+            fail("CommitPushed parentHash is not the parent read before the push")
+        if _addr(args.get("author")) != sender:
+            fail("CommitPushed author is not the sender")
+        if args.get("manifestCID") != cid:
+            fail("CommitPushed manifestCID is not the verified bundle CID")
+        commit = _hex(args.get("commitHash"))
+        if commit is None or commit == ZERO_BYTES32:
+            fail("CommitPushed commitHash is missing")
+        evidence.update({"repo_id": repo_id, "parent": parent.lower() if parent else None,
+                         "author": sender, "cid": cid, "commit": commit})
+        return evidence
+
+    def _await(self, tx: str, polls: int) -> Receipt | None:
+        for poll in range(max(polls, 1)):
             receipt = self._chain.receipt(tx)
             if receipt is not None:
                 return receipt
-            if poll + 1 < self._max_polls:
+            if poll + 1 < polls:
                 self._sleep(self._poll)
         return None
 
@@ -255,41 +510,71 @@ class RegistryStep(Step):
         finished and a new attempt may start."""
         last: Event | None = None
         intent: Event | None = None
+        tx: str | None = None
+        context: dict[str, object] = {}
         for event in self._events(row):
             if event.stage != stage:
                 continue
             last = event
             if event.kind == EVENT_INTENT:
-                intent = event
+                intent, tx, context = event, None, dict(_detail(event))
+            elif tx is None:
+                tx = _opt(_detail(event).get("tx"))
+                cli_repo = _detail(event).get("repo_id")
+                if isinstance(cli_repo, str):
+                    context["cli_repo_id"] = cli_repo
         if last is None or intent is None or last.outcome in (FAILED, REVERTED):
-            return _Phase(None, None, None, False, False)
-        info = _detail(intent)
-        ref = _opt(info.get("ref"))
-        parent = _opt(info.get("parent"))
+            return _NO_PHASE
         if last.kind == EVENT_INTENT:
-            return _Phase(None, ref, parent, True, False)
-        tx = _opt(_detail(last).get("tx"))
-        return _Phase(tx, ref, parent, tx is None, last.outcome == MINED)
+            return _Phase(None, _opt(context.get("ref")), _opt(context.get("parent")),
+                          True, False, context)
+        tx = tx or _opt(_detail(last).get("tx"))
+        return _Phase(tx, _opt(context.get("ref")), _opt(context.get("parent")),
+                      tx is None, last.outcome == MINED, context)
 
-    def _record_head(self, row: Row, repo_id: str, tx: str) -> None:
-        head = self._chain.head_of(repo_id)
-        self._event(row, HEAD, "recorded", {"tx": tx, "head": head})
-
-    def _recorded_head(self, row: Row) -> str | None:
-        found: str | None = None
+    def _evidence(self, row: Row, stage: str) -> dict[str, object] | None:
+        """The verified evidence of the latest attempt of stage, if it was verified."""
+        phase = self._phase(row, stage)
+        if phase.tx is None:
+            return None
+        found: dict[str, object] | None = None
         for event in self._events(row):
-            if event.stage == HEAD:
-                found = _opt(_detail(event).get("head"))
+            if event.stage != VERIFY:
+                continue
+            data = _detail(event)
+            if data.get("phase") == stage and data.get("tx") == phase.tx:
+                found = data if event.outcome == VERIFIED else None
         return found
 
+    def _record_head(self, row: Row, pushed: dict[str, object], read_head: bool = True) -> None:
+        """Store the pushed commit hash; the head read is informational only."""
+        commit, tx = pushed.get("commit"), pushed.get("tx")
+        for event in self._events(row):
+            if event.stage == HEAD and _detail(event).get("tx") == tx:
+                return
+        repo_id = _opt(pushed.get("repo_id"))
+        head = self._chain.head_of(repo_id) if read_head and repo_id is not None else None
+        self._event(row, HEAD, "recorded", {"tx": tx, "head": commit, "commit": commit,
+                                            "chain_head": head})
+
     def _spent(self, row: Row) -> int:
-        total = 0
+        """Mined and reverted gas of every registry tx of the row, once per tx."""
+        costs: dict[str, int] = {}
         for event in self._events(row):
             if event.stage in (CREATE, PUSH) and event.outcome in (MINED, REVERTED):
-                cost = _detail(event).get("cost")
-                if isinstance(cost, int):
-                    total += cost
-        return total
+                data = _detail(event)
+                cost, tx = data.get("cost"), data.get("tx")
+                if type(cost) is int and cost >= 0:
+                    costs.setdefault(tx if isinstance(tx, str) else f"#{len(costs)}", cost)
+        return sum(costs.values())
+
+
+def _settled(events: list[Event], stage: str, tx: str) -> str | None:
+    for event in events:
+        if (event.stage == stage and event.outcome in (MINED, REVERTED)
+                and _detail(event).get("tx") == tx):
+            return event.outcome
+    return None
 
 
 def _detail(event: Event) -> dict[str, object]:
@@ -297,8 +582,20 @@ def _detail(event: Event) -> dict[str, object]:
         data = json.loads(event.detail)
     except ValueError:
         return {}
-    return data if isinstance(data, dict) else {}
+    return {str(k): v for k, v in data.items()} if isinstance(data, dict) else {}
 
 
 def _opt(value: object) -> str | None:
     return value if isinstance(value, str) else None
+
+
+def _hex(value: object) -> str | None:
+    if isinstance(value, (bytes, bytearray)) and len(value) == 32:
+        return "0x" + bytes(value).hex()
+    if isinstance(value, str) and _BYTES32.fullmatch(value.lower()):
+        return value.lower()
+    return None
+
+
+def _addr(value: object) -> str | None:
+    return value.lower() if isinstance(value, str) and _ADDRESS.fullmatch(value) else None

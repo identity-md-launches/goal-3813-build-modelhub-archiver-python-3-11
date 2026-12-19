@@ -7,35 +7,49 @@ repeatable by their existing Steps at the last durable stage.
 
 import json
 from dataclasses import dataclass
-from datetime import datetime
 
 from ..core.errors import AmbiguousOutcome, ArchiverError
 from ..core.model import Row, Stage
 from ..core.ports import RegistryChain
-from ..publish.registry import CREATE, PUSH
+from ..publish.registry import CREATE, PUSH, RegistryStep, settle_receipt
 from ..state import EVENT_INTENT, BudgetLedger, Event, StateStore
 
 
-def _detail(event: Event) -> dict[str, object]:
-    value: object = json.loads(event.detail)
+def _tx(event: Event) -> str | None:
+    try:
+        value: object = json.loads(event.detail)
+    except ValueError:
+        raise ArchiverError("invalid saved send detail") from None
     if not isinstance(value, dict):
         raise ArchiverError("invalid saved send detail")
-    return {str(k): v for k, v in value.items()}
+    tx = value.get("tx")
+    return tx if isinstance(tx, str) and tx else None
 
 
-@dataclass(frozen=True)
-class _ReceiptClock:
-    at: datetime
-
-    def now(self) -> datetime:
-        return self.at
+def _ref(event: Event) -> str | None:
+    try:
+        value: object = json.loads(event.detail)
+    except ValueError:
+        return None
+    ref = value.get("ref") if isinstance(value, dict) else None
+    return ref if isinstance(ref, str) else None
 
 
 @dataclass
 class Recovery:
+    """Settles saved registry hashes before discovery.
+
+    With ``registry`` (the engine's RegistryStep) every saved hash goes through
+    RegistryStep.reconcile: the same receipt-event verification as a fresh send, so
+    a mined push registers only with verified RepoCreated/CommitPushed evidence.
+    Without it, receipts are only charged (once) and logged; nothing advances, and
+    the RegistryStep verifies them on its next run.
+    """
+
     store: StateStore
     ledger: BudgetLedger
     chain: RegistryChain
+    registry: RegistryStep | None = None
 
     def __call__(self, row: Row) -> tuple[Row, bool]:
         """Return (current row, ready to drive). Never download, publish or send."""
@@ -49,6 +63,8 @@ class Recovery:
             return row, True
         if not row.bundle_cid:
             raise ArchiverError("pinned row has no verified bundle CID")
+        if self.registry is not None:
+            return self.registry.reconcile(row)
         for stage in (CREATE, PUSH):
             phase = [e for e in events if e.stage == stage]
             if not phase:
@@ -56,57 +72,16 @@ class Recovery:
             last = phase[-1]
             if last.kind == EVENT_INTENT:
                 raise AmbiguousOutcome(f"{stage}: intent has no saved transaction hash")
-            if last.outcome not in ("sent", "mined"):
+            if last.outcome != "sent":
                 continue
-            data = _detail(last)
-            tx = data.get("tx")
-            if not isinstance(tx, str) or not tx:
+            tx = _tx(last)
+            if tx is None:
                 raise AmbiguousOutcome(f"{stage}: saved transaction hash is missing")
-            if last.outcome == "sent":
-                receipt = self.chain.receipt(tx)
-                if receipt is None:
-                    return self.store.set_error(
-                        row, f"{stage}: no receipt yet for {tx}", row.status,
-                    ), False
-                ref = data.get("ref")
-                cost = receipt.gas_used * receipt.effective_gas_price
-                if receipt.status not in (0, 1) or cost < 0:
-                    raise ArchiverError("invalid saved transaction receipt")
-                with self.store.transaction():
-                    if isinstance(ref, str):
-                        held = self.ledger.get(ref)
-                        if held is not None and held.state == "open":
-                            # A restart may occur days after mining. Debit the
-                            # receipt's UTC day, keeping the process clock intact.
-                            BudgetLedger(self.store, self.ledger.budgets,
-                                         _ReceiptClock(receipt.block_time)).settle(ref, cost)
-                    now = self.store.now()
-                    self.store.log_event(
-                        row.repo, row.hf_commit, stage, now, now,
-                        "mined" if receipt.status == 1 else "reverted",
-                        json.dumps({"ref": ref, "tx": tx, "cost": cost}),
-                    )
-                if receipt.status == 0:
-                    return self.store.set_error(row, f"{stage}: {tx} reverted"), False
-            if stage == PUSH:
-                # A confirmed push is complete even if the head has since moved.
-                # In particular, a crash between mined and registry.head must not
-                # make RegistryStep push the same revision a second time.
-                all_events = self.store.events(row.repo, row.hf_commit)
-                create_tx: str | None = None
-                costs: dict[str, int] = {}
-                for event in all_events:
-                    if event.stage not in (CREATE, PUSH) or event.outcome not in ("mined", "reverted"):
-                        continue
-                    detail = _detail(event)
-                    saved_tx, spent = detail.get("tx"), detail.get("cost")
-                    if not isinstance(saved_tx, str) or type(spent) is not int or spent < 0:
-                        raise ArchiverError("invalid saved transaction cost")
-                    costs[saved_tx] = spent
-                    if event.stage == CREATE and event.outcome == "mined":
-                        create_tx = saved_tx
-                return self.store.advance(row, Stage.REGISTERED, {
-                    "repo_create_tx": create_tx, "commit_push_tx": tx,
-                    "gas_wei": row.gas_wei + sum(costs.values()),
-                }), True
+            receipt = self.chain.receipt(tx)
+            if receipt is None:
+                return self.store.set_error(
+                    row, f"{stage}: no receipt yet for {tx}", row.status), False
+            settle_receipt(self.store, self.ledger, row, stage, tx, _ref(last), receipt)
+            if receipt.status == 0:
+                return self.store.set_error(row, f"{stage}: {tx} reverted"), False
         return row, True

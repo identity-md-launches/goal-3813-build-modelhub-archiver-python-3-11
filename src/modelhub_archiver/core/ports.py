@@ -1,6 +1,6 @@
 """Synchronous contracts. Times are UTC, registry bytes32 values are 0x hex."""
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import NamedTuple, Protocol
@@ -43,11 +43,36 @@ class BundlePublisher(Protocol):
     def publish(self, path: Path) -> str: ...
 
 
+class RegistryEvent(NamedTuple):
+    """One ModelRegistry log decoded with the CLI's pinned ABI.
+
+    ``name`` is the ABI event name (``RepoCreated``, ``CommitPushed``), ``address``
+    the emitting contract. In ``args`` bytes32 values are lowercase 0x hex, addresses
+    lowercase 0x hex, integers ints and strings strs.
+    """
+
+    name: str
+    address: str
+    args: Mapping[str, object]
+    log_index: int = 0
+
+
 class Receipt(NamedTuple):
+    """A mined transaction. The optional fields are the evidence a registry write is
+    verified against: the chain that served it, the signer (``sender``), the called
+    contract (``to``), the registry address the reader is bound to (``registry``)
+    and that registry's decoded logs (``events``). Missing evidence never verifies."""
+
     status: int
     gas_used: int
     effective_gas_price: int
     block_time: datetime
+    chain_id: int | None = None
+    sender: str | None = None
+    to: str | None = None
+    registry: str | None = None
+    events: tuple[RegistryEvent, ...] = ()
+    block_number: int | None = None
 
 
 class RegistryChain(Protocol):

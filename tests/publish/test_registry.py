@@ -10,7 +10,7 @@ from modelhub_archiver.testing.fakes import FakeCliRunner, FakeRegistryChain
 
 from .support import (
     CID, COMMIT2, HEAD1, HEAD2, REPO_ID, SENDER, TX1, TX2, PublishCase, create_reply,
-    fail, push_reply, receipt,
+    created, fail, push_reply, pushed,
 )
 
 SLUG = "archive/owner/name"
@@ -69,8 +69,8 @@ class RegistryTests(PublishCase):
         self.runner.queue(("repo", "create"), create_reply())
         self.runner.queue(("commit", "push"), push_reply())
         self.chain.queue("receipt", None, TX1)
-        self.chain.queue("receipt", receipt(gas=10, price=3), TX1)
-        self.chain.queue("receipt", receipt(gas=20, price=3), TX2)
+        self.chain.queue("receipt", created(gas=10, price=3), TX1)
+        self.chain.queue("receipt", pushed(ZERO_BYTES32, HEAD1, gas=20, price=3), TX2)
         out = self.step().run(self.row(), send=True)
         self.assertEqual((out.stage, out.status), (Stage.REGISTERED, Status.ACTIVE))
         self.assertEqual((out.repo_create_tx, out.commit_push_tx, out.gas_wei),
@@ -87,7 +87,7 @@ class RegistryTests(PublishCase):
     def test_new_revision_uses_previous_head_as_parent(self) -> None:
         self.script_existing_repo(HEAD1, HEAD2)
         self.runner.queue(("commit", "push"), push_reply())
-        self.chain.queue("receipt", receipt(), TX2)
+        self.chain.queue("receipt", pushed(HEAD1, HEAD2), TX2)
         out = self.step().run(self.row(COMMIT2), send=True)
         self.assertEqual(out.stage, Stage.REGISTERED)
         self.assertIsNone(out.repo_create_tx)
@@ -139,7 +139,7 @@ class RegistryTests(PublishCase):
         self.script_existing_repo()
         self.chain.queue("balance_wei", 10**17, SENDER)
         self.runner.queue(("commit", "push"), push_reply())
-        self.chain.queue("receipt", receipt(), TX2)
+        self.chain.queue("receipt", pushed(HEAD1, HEAD2), TX2)
         out = self.step(require_balance=True).run(self.row(), send=True)
         self.assertEqual(out.stage, Stage.REGISTERED)
 
@@ -148,14 +148,15 @@ class RegistryTests(PublishCase):
     def test_revert_settles_and_fails_then_retry_resends(self) -> None:
         self.script_existing_repo()
         self.runner.queue(("commit", "push"), push_reply())
-        self.chain.queue("receipt", receipt(status=0, gas=50, price=2), TX2)
+        self.chain.queue("receipt", pushed(HEAD1, HEAD2, status=0, gas=50, price=2), TX2)
         out = self.step().run(self.row(), send=True)
         self.assertEqual((out.stage, out.status), (Stage.PINNED, Status.FAILED))
         self.assertEqual(self.ledger.status(Budget.GAS).spent, 100)
         (again,) = self.store.retry("owner/name")
+        self.chain = FakeRegistryChain()  # drop the unread post-push head of run one
         self.script_existing_repo()
         self.runner.queue(("commit", "push"), push_reply(TX1))
-        self.chain.queue("receipt", receipt(gas=10, price=1), TX1)
+        self.chain.queue("receipt", pushed(HEAD1, HEAD2, gas=10, price=1), TX1)
         done = self.step().run(again, send=True)
         self.assertEqual((done.stage, done.commit_push_tx, done.gas_wei),
                          (Stage.REGISTERED, TX1, 110))
@@ -192,7 +193,7 @@ class RegistryTests(PublishCase):
         self.chain.queue("repo_exists", True, REPO_ID)
         self.chain.queue("head_of", HEAD1, REPO_ID)
         self.chain.queue("head_of", HEAD2, REPO_ID)
-        self.chain.queue("receipt", receipt(gas=5, price=2), TX2)
+        self.chain.queue("receipt", pushed(HEAD1, HEAD2, gas=5, price=2), TX2)
         done = self.step().run(out, send=True)
         self.assertEqual((done.stage, done.commit_push_tx, done.gas_wei),
                          (Stage.REGISTERED, TX2, 10))
@@ -208,11 +209,11 @@ class RegistryTests(PublishCase):
         self.chain.queue("repo_id_of", REPO_ID, SLUG)
         self.chain.queue("repo_id_of", REPO_ID, SLUG)
         self.chain.queue("estimate_fee_wei", 1000)
-        self.chain.queue("receipt", receipt(), TX1)
+        self.chain.queue("receipt", created(), TX1)
         self.chain.queue("head_of", ZERO_BYTES32, REPO_ID)
         self.chain.queue("head_of", HEAD1, REPO_ID)
         self.runner.queue(("commit", "push"), push_reply())
-        self.chain.queue("receipt", receipt(), TX2)
+        self.chain.queue("receipt", pushed(ZERO_BYTES32, HEAD1), TX2)
         done = self.step().run(out, send=True)
         self.assertEqual((done.stage, done.repo_create_tx), (Stage.REGISTERED, TX1))
         self.assertEqual(len([c for c in self.runner.calls
@@ -224,15 +225,13 @@ class RegistryTests(PublishCase):
         self.store.log_intent(row.repo, row.hf_commit, PUSH, '{"ref": null}')
         self.store.log_event(row.repo, row.hf_commit, PUSH, now, now, "mined",
                              '{"tx": "%s", "cost": 4}' % TX2)
-        self.store.log_event(row.repo, row.hf_commit, "registry.head", now, now,
-                             "recorded", '{"head": "%s"}' % HEAD2)
-        self.chain.queue("repo_id_of", REPO_ID, SLUG)
-        self.chain.queue("repo_exists", True, REPO_ID)
-        self.chain.queue("head_of", HEAD2, REPO_ID)
+        self.store.log_event(row.repo, row.hf_commit, "registry.verify", now, now, "verified",
+                             '{"phase": "%s", "tx": "%s", "commit": "%s"}' % (PUSH, TX2, HEAD2))
         done = self.step().run(row, send=True)
         self.assertEqual((done.stage, done.commit_push_tx, done.gas_wei),
                          (Stage.REGISTERED, TX2, 4))
         self.assertEqual(self.runner.calls, [])
+        self.assertEqual(self.chain.calls, [])
 
     def test_intent_without_hash_blocks_create(self) -> None:
         row = self.row()

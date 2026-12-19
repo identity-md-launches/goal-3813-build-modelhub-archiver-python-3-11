@@ -34,6 +34,7 @@ from modelhub_archiver.state import Event, StateStore
 from tests.calibration.fakes import FakeCalibration
 from modelhub_archiver.testing.fakes import (
     FakeBundlePublisher, FakeCliRunner, FakeClock, FakeDisk, FakeHubClient, FakeRegistryChain,
+    commit_pushed, registry_receipt, repo_created,
 )
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -378,7 +379,9 @@ class ScenarioCase(TestCase):
             self.chain.queue("estimate_fee_wei", CREATE_COST, 600_000)
             if stop:
                 return
-            self.chain.queue("receipt", Receipt(1, 10, 3, self.clock.instant), CREATE_TX)
+            self.chain.queue("receipt", registry_receipt(
+                1, 10, 3, self.clock.instant, sender=SENDER, registry=REGISTRY,
+                events=[repo_created(REGISTRY, REPO_ID, SENDER, "archive/" + repo)]), CREATE_TX)
             self.chain.queue("repo_id_of", REPO_ID, "archive/" + repo)
             self.cli.expect(["repo", "create", "--slug", "archive/" + repo, "--relation", "BASE", *wallet],
                             CliResult(0, dict(sent=True, method="createRepo", to=REGISTRY,
@@ -387,7 +390,9 @@ class ScenarioCase(TestCase):
         self.chain.queue("estimate_fee_wei", PUSH_COST, 1_500_000)
         if stop:
             return
-        self.chain.queue("receipt", None if pending else Receipt(1, 20, 3, self.clock.instant), tx)
+        self.chain.queue("receipt", None if pending else registry_receipt(
+            1, 20, 3, self.clock.instant, sender=SENDER, registry=REGISTRY,
+            events=[commit_pushed(REGISTRY, REPO_ID, head, parent, SENDER, cid)]), tx)
         if not pending:
             self.chain.queue("head_of", head, REPO_ID)
         self.cli.expect(["commit", "push", "--repo-id", REPO_ID, "--parent-hash", parent,
@@ -421,3 +426,10 @@ class ScenarioCase(TestCase):
         self.assertEqual((row["stage"], row["status"]), (stage.value, "active"))
         self.assertIn(name, str(row["last_error"]))
         self.assertNotIn("Traceback", result.stderr)
+
+
+def push_receipt(at: datetime, *, parent: str = ZERO_BYTES32, head: str = HEAD1,
+                 cid: str = CID, gas: int = 20, price: int = 3) -> Receipt:
+    """A mined commit push of the scenario repo with its CommitPushed evidence."""
+    return registry_receipt(1, gas, price, at, sender=SENDER, registry=REGISTRY,
+                            events=[commit_pushed(REGISTRY, REPO_ID, head, parent, SENDER, cid)])
