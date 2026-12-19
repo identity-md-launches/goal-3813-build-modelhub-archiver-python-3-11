@@ -21,7 +21,8 @@ def _cancel_download(config: Config, store: StateStore, row: Row) -> None:
     """A terminal preview decision also ends any interrupted download."""
     ledger = BudgetLedger(store, config.budgets)
     ref = _download_ref(row)
-    if ledger.get(ref) is not None:
+    held = ledger.get(ref)
+    if held is not None and held.state == "open":
         ledger.release(ref)
 
 
@@ -31,6 +32,24 @@ def _denial(store: StateStore, denylist: Denylist, repo: str) -> str | None:
     if any(t.repo.casefold() == repo.casefold() for t in store.tombstones()):
         return "takedown"
     return None
+
+
+def cli_slug(repo: str) -> str:
+    """The registry slug modelhub-cli derives for an HF repo id (lower-case)."""
+    return "archive/" + repo.lower()
+
+
+def check_preview(row: Row, plan: HfPreview) -> HfPreview:
+    """Raise unless plan is the persisted identity of row: repo, SHA, slug and size."""
+    if plan.repo.casefold() != row.repo.casefold():
+        raise ArchiverError(f"preview repository differs for {row.repo}@{row.hf_commit}")
+    if plan.commit != row.hf_commit:
+        raise ArchiverError(f"preview commit differs for {row.repo}@{row.hf_commit}")
+    if plan.slug != cli_slug(row.repo):
+        raise ArchiverError("CLI preview slug differs from the canonical archive slug")
+    if plan.total_bytes != row.size_bytes:
+        raise ArchiverError(f"preview size differs for {row.repo}@{row.hf_commit}")
+    return plan
 
 
 def preview_for(store: StateStore, row: Row) -> HfPreview:
@@ -96,9 +115,18 @@ def discover(
             continue
         seen.add(key)
         with store.transaction():
-            row = store.get(*key) or store.upsert_discovered(*key)
-            if row.status != Status.ACTIVE or row.stage not in (Stage.DISCOVERED, Stage.PREVIEWED):
+            found = store.get(*key)
+            if found is not None and (found.status != Status.ACTIVE
+                                      or found.stage not in (Stage.DISCOVERED, Stage.PREVIEWED)):
+                # Completed, denied, skipped, refused and later-stage rows keep their state.
                 continue
+            if plan.slug != cli_slug(repo):
+                # Rejected before any preview is saved, so retry re-previews instead
+                # of driving a download from a drifted plan.
+                raise ArchiverError("CLI preview slug differs from the canonical archive slug")
+            row = found or store.upsert_discovered(*key)
+            if row.stage == Stage.PREVIEWED:
+                check_preview(row, preview_for(store, row))
             if row.stage == Stage.DISCOVERED:
                 row = store.advance(row, Stage.PREVIEWED, {"size_bytes": plan.total_bytes})
                 store.log_event(*key, Stage.PREVIEWED, start, store.now(), "ok",

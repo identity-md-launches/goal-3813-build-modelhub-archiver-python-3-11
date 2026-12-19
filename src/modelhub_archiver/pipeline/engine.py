@@ -351,10 +351,17 @@ class Engine:
                     commit = self.hub.revision(repo).hf_commit
                 except Exception:
                     pass
-            if commit is not None:
-                row = self.store.get(repo, commit) or self.store.upsert_discovered(repo, commit)
-                self._error(row, exc, run)
+            stored = self.store.get(repo, commit) if commit is not None else None
+            if commit is not None and (stored is None or (
+                    stored.status == Status.ACTIVE
+                    and stored.stage in (Stage.DISCOVERED, Stage.PREVIEWED))):
+                self._error(stored or self.store.upsert_discovered(repo, commit), exc, run)
             else:
+                # A discovery error never rewrites a completed, denied, skipped,
+                # refused, blocked, failed or later-stage row: HF's current
+                # revision (hub.revision) is only a guess at what the CLI resolved.
+                # The error is reported on a repo-level line and the row is left as is.
+                commit = None
                 run.line(repo, None).update({
                     "last_error": redact(f"{type(exc).__name__}: {exc}"),
                     "outcome": "refused" if isinstance(exc, CliRefusal) else "blocked",
@@ -385,6 +392,10 @@ class Engine:
                     step = self._steps.get(row.stage)
                     if step is None:
                         raise ArchiverError(f"no step for {row.stage.value}")
+                    if row.stage != Stage.PREVIEWED:
+                        # Later stages write torrents, manifests and bundles: a
+                        # resumed row must not start them above the high-water mark.
+                        self.ledger.check_disk(self.config.paths.data_dir, 0)
                     result = step.run(row, True)
                     row = self._current(row)
                     if result != row:

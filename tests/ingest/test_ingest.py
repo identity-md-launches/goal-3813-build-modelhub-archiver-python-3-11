@@ -13,6 +13,7 @@ from modelhub_archiver.core.errors import ArchiverError, BudgetReached
 from modelhub_archiver.core.model import Row, Stage, Status
 from modelhub_archiver.core.ports import CliResult, Model, Revision, Step
 from modelhub_archiver.ingest import DownloadStep, discover, preview_for, revision_dir
+from modelhub_archiver.ingest.download import reusable_bytes
 from modelhub_archiver.state import Budget, BudgetLedger, StateStore
 from modelhub_archiver.testing.fakes import FakeCliRunner, FakeHubClient
 
@@ -36,7 +37,9 @@ def preview(commit: str = A, size: int = 10, repo: str = REPO) -> dict[str, obje
     }
 
 
-class IngestTests(TestCase):
+class IngestCase(TestCase):
+    """Temporary data, a reopenable SQLite store and fake HF/CLI ports."""
+
     def setUp(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -74,6 +77,8 @@ class IngestTests(TestCase):
                     manifestSha256="d" * 64)
         self.cli.queue(["hf", "import", f"{REPO}@{row.hf_commit}"], CliResult(0, body, ""))
 
+
+class IngestTests(IngestCase):
     def test_denied_and_tombstoned_before_preview(self) -> None:
         self.block.write_text("org/*")
         self.store.add_tombstone("x/y", "removed")
@@ -164,10 +169,10 @@ class IngestTests(TestCase):
 
     def test_exact_fit_settle_actual_and_record_paths(self) -> None:
         row = self.plan()
-        self.download(row, 9)
+        self.download(row, 10)
         downloaded = self.step.run(row, True)
-        self.assertEqual((downloaded.stage, downloaded.downloaded_bytes), (Stage.DOWNLOADED, 9))
-        self.assertEqual(self.ledger.status(Budget.BYTES).spent, 9)
+        self.assertEqual((downloaded.stage, downloaded.downloaded_bytes), (Stage.DOWNLOADED, 10))
+        self.assertEqual(self.ledger.status(Budget.BYTES).spent, 10)
         root = self.data / REPO / A
         detail = json.loads(self.store.events(REPO, A)[-1].detail)
         self.assertEqual(detail["manifest"], str(root / "manifest.json"))
@@ -256,3 +261,102 @@ class IngestTests(TestCase):
             self.step.run(row, True)
         self.assertEqual(len(self.cli.calls), 1)
         self.assertEqual(self.ledger.open_reservations(), [])
+
+
+class RevisionIdentityTests(IngestCase):
+    """Every download needs the persisted repo, SHA, CLI slug and selected size."""
+
+    def downloads(self) -> list[tuple[str, ...]]:
+        return [tuple(c.args[0]) for c in self.cli.calls if "--download" in c.args[0]]
+
+    def test_discover_rejects_slug_drift_before_saving_a_preview(self) -> None:
+        self.cli.queue(["hf", "import", REPO],
+                       CliResult(0, dict(preview(), slug="archive/other/model"), ""))
+        with self.assertRaises(ArchiverError):
+            self.rows([REPO])
+        self.assertIsNone(self.store.get(REPO, A))
+        self.assertEqual(self.store.events(REPO), [])
+
+    def test_saved_preview_with_drifted_slug_never_downloads(self) -> None:
+        row = self.plan()
+        plan = json.loads(self.store.events(REPO, A)[-1].detail)
+        plan["slug"] = "archive/other/model"
+        now = self.store.now()
+        self.store.log_event(REPO, A, Stage.PREVIEWED, now, now, "ok", json.dumps(plan),
+                             kind="hf_preview")
+        self.download(row)
+        with self.assertRaises(ArchiverError):
+            self.step.run(row, True)
+        self.assertEqual(self.downloads(), [])
+        self.assertEqual(self.ledger.open_reservations(), [])
+
+    def test_missing_preview_never_downloads(self) -> None:
+        row = self.store.advance(self.store.upsert_discovered(REPO, A), Stage.PREVIEWED,
+                                 {"size_bytes": 10})
+        with self.assertRaises(ArchiverError):
+            self.step.run(row, True)
+        self.assertEqual(self.cli.calls, [])
+
+    def test_max_bytes_is_pinned_and_bounded_by_the_preview(self) -> None:
+        self.cli.queue(["hf", "import", REPO], CliResult(0, preview(size=7), ""))
+        row = self.rows([REPO])[0]
+        self.download(row, 7)
+        self.assertEqual(self.step.run(row, True).stage, Stage.DOWNLOADED)
+        args = self.downloads()[0]
+        self.assertEqual(args[2], f"{REPO}@{A}")
+        self.assertEqual(args[args.index("--max-bytes") + 1], "7")
+
+    def test_download_size_drift_keeps_the_hold_and_never_advances(self) -> None:
+        row = self.plan()
+        self.download(row, 9)
+        with self.assertRaises(ArchiverError):
+            self.step.run(row, True)
+        self.assertEqual(self.store.get(REPO, A), row)
+        self.assertEqual(self.ledger.status(Budget.BYTES).reserved, 10)
+        self.assertEqual(self.ledger.status(Budget.BYTES).spent, 0)
+        # The retry reuses the same open hold instead of failing on a closed ref.
+        self.download(row)
+        self.assertEqual(self.step.run(row, True).stage, Stage.DOWNLOADED)
+        self.assertEqual(self.ledger.status(Budget.BYTES).spent, 10)
+
+    def test_denylist_added_during_download_settles_bytes_and_denies(self) -> None:
+        row = self.plan()
+        self.download(row)
+        original = self.cli.run
+
+        def deny_then_run(args: object, timeout: int) -> CliResult:
+            self.block.write_text(REPO)
+            return original(args, timeout)  # type: ignore[arg-type]
+
+        self.cli.run = deny_then_run  # type: ignore[method-assign]
+        result = self.step.run(row, True)
+        self.assertEqual(result.status, Status.DENIED)
+        self.assertEqual(result.stage, Stage.PREVIEWED)
+        self.assertEqual(self.ledger.open_reservations(), [])
+        self.assertEqual(self.ledger.status(Budget.BYTES).spent, 10)
+
+    def test_disk_admission_without_an_open_hold_credits_no_local_files(self) -> None:
+        row = self.plan()
+        files = revision_dir(self.data, row) / "files"
+        files.mkdir(parents=True)
+        (files / "weights.safetensors").write_bytes(b"x" * 5)
+        # 5 stale bytes + 10 planned exceed the 10-byte mark; nothing was ever reserved.
+        with self.assertRaises(BudgetReached):
+            self.step.run(row, True)
+        self.assertEqual(self.cli.calls[1:], [])
+
+    def test_reusable_bytes_ignores_temporaries_links_hidden_and_oversized(self) -> None:
+        files = self.base / "files"
+        (files / ".cache").mkdir(parents=True)
+        (files / "a.safetensors").write_bytes(b"a" * 4)
+        (files / "b.part").write_bytes(b"b" * 4)
+        (files / "c.incomplete").write_bytes(b"c" * 4)
+        (files / ".hidden").write_bytes(b"h" * 4)
+        (files / ".cache" / "blob").write_bytes(b"h" * 4)
+        (files / "huge.bin").write_bytes(b"u" * 11)
+        (files / "link").symlink_to(files / "a.safetensors")
+        self.assertEqual(reusable_bytes(files, 10), 4)
+        self.assertEqual(reusable_bytes(files, 3), 0)
+        self.assertEqual(reusable_bytes(self.base / "absent", 10), 0)
+        (files / "d.safetensors").write_bytes(b"d" * 9)
+        self.assertEqual(reusable_bytes(files, 10), 10)  # never above the selected size

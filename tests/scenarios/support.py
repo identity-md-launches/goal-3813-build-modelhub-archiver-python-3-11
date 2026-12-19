@@ -280,9 +280,11 @@ class ScenarioCase(TestCase):
         self.cli.expect(["hf", "import", f"{repo}@{commit}" if pinned else repo],
                         result or CliResult(0, preview(repo, commit), ""))
 
-    def download_args(self, repo: str = REPO, commit: str = A) -> list[str]:
+    def download_args(self, repo: str = REPO, commit: str = A, size: int = SIZE) -> list[str]:
+        # --max-bytes is bounded by the persisted preview size and the current config.
         root = self.root(repo, commit)
-        return ["hf", "import", f"{repo}@{commit}", "--max-bytes", str(self.config.discovery.max_bytes_per_repo),
+        bound = min(size, self.config.discovery.max_bytes_per_repo)
+        return ["hf", "import", f"{repo}@{commit}", "--max-bytes", str(bound),
                 "--out-dir", str(root / "files"), "--manifest-out", str(root / "manifest.json"), "--download"]
 
     def queue_download(self, repo: str = REPO, commit: str = A,
