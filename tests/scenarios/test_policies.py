@@ -22,7 +22,7 @@ class DenylistAndTakedownScenarios(ScenarioCase):
         self.assertEqual(result.json()["skipped"], 1)
         self.assertEqual([args[2] for args in self.args("hf", "import")], [OTHER, OTHER + "@" + A])
         self.assertFalse(self.root().exists())
-        self.assertEqual(self.report()["totals"]["revisions"], 1)
+        self.assertEqual(self.totals()["revisions"], 1)
 
     def test_denylist_changed_between_runs_stops_an_already_previewed_row(self) -> None:
         self.queue_preview()
@@ -51,7 +51,7 @@ class DenylistAndTakedownScenarios(ScenarioCase):
         self.assertEqual(result.json()["skipped"], 1)
         self.assertEqual(self.args(), before)
         self.assertFalse(self.root(commit=B).exists())
-        self.assertEqual(self.report()["totals"]["revisions"], 1)
+        self.assertEqual(self.totals()["revisions"], 1)
         retry = self.invoke("retry", REPO)
         self.assertEqual(retry.code, 2)
         self.assertIn("tombstoned", retry.stderr)
@@ -119,7 +119,7 @@ class RevisionLineageScenarios(ScenarioCase):
         self.assertEqual(current["status"], "done")
         self.assertIsNone(current["repo_create_tx"])
         self.assertEqual(self.row(), original)
-        self.assertEqual(self.report()["totals"]["revisions"], 2)
+        self.assertEqual(self.totals()["revisions"], 2)
         self.assertEqual(len(self.args("repo", "create")), 1)
         creates = self.args("repo", "create")[0]
         self.assertEqual(creates[creates.index("--slug") + 1], "archive/" + REPO)
@@ -145,7 +145,7 @@ class RevisionLineageScenarios(ScenarioCase):
         self.assertEqual(self.args()[len(before):], [("hf", "import", REPO)])
         self.assertEqual(self.chain.calls, chain_before)
         self.assertEqual(self.row(), original)
-        self.assertEqual(self.report()["totals"]["revisions"], 1)
+        self.assertEqual(self.totals()["revisions"], 1)
 
 
 class LicenceRefusalScenarios(ScenarioCase):

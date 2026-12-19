@@ -275,6 +275,9 @@ class ScenarioCase(TestCase):
     def set_budget(self, name: str, cap: int) -> None:
         self.config = replace(self.config, budgets=replace(self.config.budgets, **{name: cap}))
 
+    def totals(self) -> dict[str, object]:
+        return cast(dict[str, dict[str, object]], self.report())["totals"]
+
     def budget(self, name: str) -> dict[str, object]:
         return cast(dict[str, dict[str, object]], self.report()["budgets"])[name]
 
@@ -283,7 +286,7 @@ class ScenarioCase(TestCase):
                                   for index, repo in enumerate(repos)], self.config.discovery.limit)
 
     def queue_preview(self, repo: str = REPO, commit: str = A, *, pinned: bool = False,
-                      result: CliResult | None = None) -> None:
+                      result: CliResult | BaseException | None = None) -> None:
         self.cli.expect(["hf", "import", f"{repo}@{commit}" if pinned else repo],
                         result or CliResult(0, preview(repo, commit), ""))
 

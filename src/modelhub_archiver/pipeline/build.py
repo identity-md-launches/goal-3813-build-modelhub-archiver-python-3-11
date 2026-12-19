@@ -82,6 +82,7 @@ class _RevisionPin(Step):
     cli: CliRunner
     publisher: BundlePublisher | None
     manifest_of: Callable[[Row], Path]
+    digest_of: Callable[[Row], str | None]
 
     @property
     def from_stage(self) -> Stage:
@@ -98,6 +99,7 @@ class _RevisionPin(Step):
             readme_of=lambda _: readme if readme.is_file() else None,
             bundle_dir=root, timeout=self.config.cli.timeout_seconds,
             kubo_api_url=self.config.pin.kubo_api_url, publisher=self.publisher,
+            manifest_digest_of=self.digest_of,
         )
         return step.run(row, send)
 
@@ -122,7 +124,8 @@ def build_engine_from(config: Config, ports: Ports) -> Engine:
             read_url = config.chains.calibration.read_rpc_url
             reads = LazyCalibration(lambda: JsonRpcCalibration(read_url))
         filecoin = FilecoinStep(config, store, cli, ledger, root_of, reads)
-        pin = _RevisionPin(config, store, cli, ports.publisher, filecoin.manifest_of)
+        pin = _RevisionPin(config, store, cli, ports.publisher, filecoin.manifest_of,
+                           filecoin.manifest_digest_of)
         chain = config.chains.sepolia
         registry = RegistryStep(
             store, ledger, cli, ports.chain, ports.denylist,

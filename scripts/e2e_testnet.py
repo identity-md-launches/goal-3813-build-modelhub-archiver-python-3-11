@@ -78,6 +78,8 @@ _PROGRESS_FIELDS: tuple[str, ...] = ("transactions", "unresolved_intents", "stag
 class TestModel:
     """One immutable testnet target and its expected selected-byte count."""
 
+    __test__ = False  # a data record, not a pytest test class
+
     repo: str
     commit: str
     selected_bytes: int

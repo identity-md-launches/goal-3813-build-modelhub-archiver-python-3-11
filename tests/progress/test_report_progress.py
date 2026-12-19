@@ -2,24 +2,50 @@
 
 from __future__ import annotations
 
-from modelhub_archiver.core.model import Stage, Status
-from modelhub_archiver.pipeline._recovery import Recovery
+import json
 
-from tests.progress.support import CREATE, PUSH, SECRET_URL, ProgressCase, tx
+from modelhub_archiver.core.model import Row, Stage, Status
+from modelhub_archiver.modelhub.commands import ZERO_BYTES32
+from modelhub_archiver.pipeline._recovery import Recovery
+from modelhub_archiver.publish.registry import RegistryStep
+from modelhub_archiver.testing.fakes import commit_pushed, registry_receipt, repo_created
+
+from tests.progress.support import (
+    CREATE, PUSH, REGISTRY, SECRET_URL, SENDER, ProgressCase, tx,
+)
 
 REPO = "timm/resnet18.a1_in1k"
 COMMIT = "4" * 40
 OTHER = "owner/other"
 OTHER_COMMIT = "5" * 40
+REPO_ID = "0x" + "ab" * 32
+COMMIT_HASH = "0x" + "cd" * 32
 
 
 class ReportProgressTest(ProgressCase):
     def recovery(self) -> Recovery:
         return Recovery(self.store, self.engine.ledger, self.chain)  # type: ignore[arg-type]
 
+    def verifying_recovery(self) -> Recovery:
+        """Recovery as production builds it: with the RegistryStep, so a mined push
+        registers only with verified RepoCreated/CommitPushed receipt evidence."""
+        step = RegistryStep(self.store, self.engine.ledger, None, self.chain,  # type: ignore[arg-type]
+                            self.engine.denylist, rpc_url=SECRET_URL, sender=SENDER,
+                            timeout=60, registry=REGISTRY, max_polls=1)
+        return Recovery(self.store, self.engine.ledger, self.chain, step)  # type: ignore[arg-type]
+
+    def sent_with(self, row: Row, stage: str, tx_hash: str, context: dict[str, object]) -> None:
+        """A registry intent carrying RegistryStep's context, then its sent event."""
+        ref = f"sepolia:{row.repo}@{row.hf_commit}:{stage}:0"
+        self.store.log_intent(row.repo, row.hf_commit, stage, json.dumps(
+            {"ref": ref, "fee": 10, "rpc": SECRET_URL, **context}))
+        self.event(row, stage, "sent", {"ref": ref, "tx": tx_hash, "note": SECRET_URL})
+
     def test_pending_create_then_push_across_restarts(self) -> None:
         row = self.pinned(REPO, COMMIT)
-        self.sent(row, CREATE, tx(1))
+        slug = row.slug
+        self.sent_with(row, CREATE, tx(1), {"parent": None, "repo_id": REPO_ID,
+                                            "slug": slug, "relation": "BASE"})
         report, _ = self.report()
         line = self.row_report(report, REPO)
         self.assertEqual([{"stage": CREATE, "tx": tx(1), "status": "pending", "gas_paid_wei": None}],
@@ -32,7 +58,7 @@ class ReportProgressTest(ProgressCase):
         self.assertEqual({"mined": 0, "pending": 1, "reverted": 0}, totals["transactions"])
 
         # Restart one: the create receipt is still missing; checked once, nothing sent.
-        current, ready = self.recovery()(row)
+        current, ready = self.verifying_recovery()(row)
         self.assertFalse(ready)
         self.assertEqual([tx(1)], self.chain.lookups)
         self.assertEqual(Status.ACTIVE, current.status)
@@ -41,20 +67,29 @@ class ReportProgressTest(ProgressCase):
         assert isinstance(pending, list)
         self.assertEqual("pending", pending[0]["status"])
 
-        # Restart two: the create is mined; the push is then sent and left pending.
-        self.chain.mine(tx(1), 1, 500, 7, self.clock.now())
-        current, ready = self.recovery()(current)
+        # Restart two: the create is mined and verified; the push is then sent and left pending.
+        self.chain.receipts[tx(1)] = registry_receipt(
+            1, 500, 7, self.clock.now(), sender=SENDER, registry=REGISTRY,
+            events=[repo_created(REGISTRY, REPO_ID, SENDER, slug)])
+        current, ready = self.verifying_recovery()(current)
         self.assertTrue(ready)
-        self.sent(current, PUSH, tx(2))
+        self.assertEqual(Stage.PINNED, current.stage)
+        self.sent_with(current, PUSH, tx(2), {"parent": ZERO_BYTES32, "repo_id": REPO_ID,
+                                              "cid": current.bundle_cid})
         report, _ = self.report()
         line = self.row_report(report, REPO)
         self.assertEqual([("registry.create", "mined", 3500), ("registry.push", "pending", None)],
                          [(t["stage"], t["status"], t["gas_paid_wei"]) for t in line["transactions"]])
         self.assertEqual(3500, line["observed_gas_wei"])
 
-        # Restart three: the push is mined and the row registers with consistent gas.
-        self.chain.mine(tx(2), 1, 1000, 9, self.clock.now())
-        current, ready = self.recovery()(current)
+        # Restart three: the push is mined with verified evidence; the row registers
+        # with consistent gas.
+        assert current.bundle_cid is not None
+        self.chain.receipts[tx(2)] = registry_receipt(
+            1, 1000, 9, self.clock.now(), sender=SENDER, registry=REGISTRY,
+            events=[commit_pushed(REGISTRY, REPO_ID, COMMIT_HASH, ZERO_BYTES32, SENDER,
+                                  current.bundle_cid)])
+        current, ready = self.verifying_recovery()(current)
         self.assertTrue(ready)
         self.assertEqual(Stage.REGISTERED, current.stage)
         report, _ = self.report()
@@ -67,6 +102,23 @@ class ReportProgressTest(ProgressCase):
         totals = report["progress"]["totals"]
         self.assertEqual({"mined": 2, "pending": 0, "reverted": 0}, totals["transactions"])
         self.assertEqual([], line["unresolved_intents"])
+
+    def test_plain_recovery_settles_gas_but_never_registers_unverified(self) -> None:
+        """Without the RegistryStep, mined receipts are charged but the row stays PINNED."""
+        row = self.pinned(REPO, COMMIT)
+        self.sent(row, CREATE, tx(1))
+        self.chain.mine(tx(1), 1, 500, 7, self.clock.now())
+        current, ready = self.recovery()(row)
+        self.assertTrue(ready)
+        self.sent(current, PUSH, tx(2))
+        self.chain.mine(tx(2), 1, 1000, 9, self.clock.now())
+        current, ready = self.recovery()(current)
+        self.assertTrue(ready)
+        self.assertEqual(Stage.PINNED, current.stage)
+        report, _ = self.report()
+        line = self.row_report(report, REPO)
+        self.assertEqual(12_500, line["observed_gas_wei"])
+        self.assertIsNone(line["commit_push_tx"])
 
     def test_revert_reports_paid_gas_on_an_unfinished_row(self) -> None:
         row = self.pinned(REPO, COMMIT)

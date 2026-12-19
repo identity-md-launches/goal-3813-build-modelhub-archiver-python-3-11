@@ -4,10 +4,15 @@ The CLI's CID (``pin --bundle-out``, offline) is the one kept. The bundle is pub
 through Kubo (``pin --provider ipfs --send``) or a BundlePublisher (Pinata). A returned
 CID differing from the CLI's, after removing at most one ``ipfs://`` prefix, blocks the
 row with CidMismatch and leaves the registry untouched.
+
+With ``manifest_digest_of`` (the production wiring), the Filecoin manifest on disk must
+still hash to the sha256 the Filecoin step recorded, also after a restart; otherwise the
+row is blocked before any pin command runs.
 """
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from pathlib import Path
 
@@ -45,6 +50,7 @@ class PinStep(Step):
         timeout: int,
         kubo_api_url: str | None = None,
         publisher: BundlePublisher | None = None,
+        manifest_digest_of: Callable[[Row], str | None] | None = None,
     ) -> None:
         if provider == KUBO and not kubo_api_url:
             raise ValueError("kubo provider needs kubo_api_url")
@@ -56,6 +62,7 @@ class PinStep(Step):
         self._runner = runner
         self._provider = provider
         self._manifest_of = manifest_of
+        self._digest_of = manifest_digest_of
         self._readme_of = readme_of
         self._bundle_dir = bundle_dir
         self._timeout = timeout
@@ -75,6 +82,9 @@ class PinStep(Step):
         if not send:
             return row
         manifest = self._manifest_of(row)
+        problem = self._manifest_problem(row, manifest)
+        if problem is not None:
+            return self._store.mark_blocked(row, problem)
         readme = self._readme_of(row)
         bundle = self.bundle_path(row)
         self._bundle_dir.mkdir(parents=True, exist_ok=True)
@@ -94,3 +104,21 @@ class PinStep(Step):
                 f"{self._provider} returned {returned!r}, the CLI built {expected!r}")
             return self._store.mark_blocked(row, str(error))
         return self._store.advance(row, Stage.PINNED, {"bundle_cid": expected})
+
+    def _manifest_problem(self, row: Row, manifest: Path) -> str | None:
+        """Why the persisted Filecoin manifest cannot be pinned, or None when it matches
+        the digest recorded by the Filecoin step (or no check is configured)."""
+        if self._digest_of is None:
+            return None
+        expected = self._digest_of(row)
+        if expected is None:
+            return "Filecoin manifest digest was not recorded; not pinned"
+        try:
+            if manifest.is_symlink() or not manifest.is_file():
+                return "Filecoin manifest is missing; not pinned"
+            actual = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        except OSError as exc:
+            return f"Filecoin manifest unreadable ({type(exc).__name__}); not pinned"
+        if actual != expected.lower():
+            return "Filecoin manifest differs from the recorded sha256; not pinned"
+        return None

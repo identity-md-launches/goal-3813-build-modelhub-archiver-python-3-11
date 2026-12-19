@@ -117,6 +117,22 @@ class FilecoinStep:
     def manifest_of(self, row: Row) -> Path:
         return self.root_of(row) / "filecoin.json"
 
+    def manifest_digest_of(self, row: Row) -> str | None:
+        """The sha256 of the Filecoin manifest recorded by the latest successful
+        upload of row (from the durable event log), or None when none was recorded."""
+        for event in reversed(self.store.events(row.repo, row.hf_commit)):
+            if event.stage != Stage.FILECOIN or event.kind != _OUTCOME:
+                continue
+            if event.outcome != "ok":
+                return None
+            try:
+                detail: object = json.loads(event.detail)
+            except ValueError:
+                return None
+            digest = detail.get("manifest_sha256") if isinstance(detail, dict) else None
+            return digest if isinstance(digest, str) and digest else None
+        return None
+
     @property
     def payer(self) -> str:
         return self.config.chains.calibration.sender_address
