@@ -10,7 +10,7 @@ import sys
 from collections import Counter
 from collections.abc import Callable, Sequence
 from datetime import UTC
-from typing import NoReturn, TextIO
+from typing import Any, NoReturn, TextIO
 
 from .core.config import Config, ConfigError, load_config
 from .core.errors import ArchiverError
@@ -25,7 +25,15 @@ EngineFactory = Callable[[Config], Engine]
 
 
 class _Parser(argparse.ArgumentParser):
-    """Make argparse's normal usage errors return through ``main`` as code 2."""
+    """Make argparse's normal usage errors return through ``main`` as code 2.
+
+    Long options must be spelled out in full: ``--s``, ``--se`` or ``--sen`` are
+    usage errors, never consent to ``--send``. Subparsers inherit this class.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> NoReturn:
         self.print_usage(sys.stderr)
@@ -126,7 +134,9 @@ def _report(engine: Engine, output: TextIO) -> None:
 
 
 def _run(engine: Engine, args: argparse.Namespace, output: TextIO) -> int:
-    summary: RunSummary = engine.run(send=args.send, limit=args.limit, only=args.only)
+    # Only the exact ``--send`` flag sets True; anything else stays a plan.
+    send = args.send is True
+    summary: RunSummary = engine.run(send=send, limit=args.limit, only=args.only)
     print(json.dumps(summary, sort_keys=True, separators=(",", ":")), file=output)
     return 3 if summary["stopped_by"] is not None else 0
 

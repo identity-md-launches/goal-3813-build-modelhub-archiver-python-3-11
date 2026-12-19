@@ -25,7 +25,7 @@ import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TextIO
+from typing import Any, NoReturn, TextIO
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
@@ -37,11 +37,15 @@ if str(_ROOT / "src") not in sys.path:
 
 from modelhub_archiver.app import main as archiver_main
 from modelhub_archiver.core.config import Config, ConfigError, load_config
-from modelhub_archiver.modelhub.commands import HfPreview, hf_import_preview
+from modelhub_archiver.core.errors import ArchiverError
+from modelhub_archiver.modelhub.commands import HfPreview, Refusal, hf_import_preview
 from modelhub_archiver.modelhub.runner import SubprocessRunner
+from modelhub_archiver.pipeline._redact import redact
 
 
 MAX_TOTAL_BYTES = 1_000_000_000
+MIN_DISCOVERY_LIMIT = 2
+DIAGNOSTIC_LIMIT = 300
 MIN_PIECE_BYTES = 127
 CALIBRATION_CHAIN_ID = 314159
 SEPOLIA_CHAIN_ID = 11155111
@@ -83,6 +87,10 @@ class PreflightError(E2EError):
     """A pinned Hugging Face preview no longer matches this calibration fixture."""
 
 
+class LimitError(E2EError):
+    """The configuration cannot run both pinned models; refused before any contact."""
+
+
 @dataclass(frozen=True)
 class ArchiveResult:
     """The JSON transcripts from one send run and its immediately following report."""
@@ -99,8 +107,23 @@ ChainIdReader = Callable[[str], int]
 MonotonicClock = Callable[[], float]
 
 
+class _Parser(argparse.ArgumentParser):
+    """Exact long options only; usage errors return through ``run`` as code 2.
+
+    ``--s``, ``--se`` and ``--sen`` are rejected instead of being read as ``--send``.
+    """
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        kwargs["allow_abbrev"] = False
+        super().__init__(*args, **kwargs)
+
+    def error(self, message: str) -> NoReturn:
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{self.prog}: error: {message}\n")
+
+
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+    parser = _Parser(
         prog="e2e_testnet.py",
         description="Exercise two fixed model archives on Calibration and Sepolia.",
     )
@@ -130,6 +153,36 @@ def rpc_chain_id(rpc_url: str) -> int:
         return int(value, 16)
     except (UnicodeDecodeError, ValueError, KeyError, TypeError):
         raise E2EError("wallet RPC returned an invalid eth_chainId response") from None
+
+
+def check_limits(config: Config) -> None:
+    """Refuse a configuration whose discovery or size limits cannot fit both pins.
+
+    Runs before any chain, CLI or archiver contact. ``archiver_send`` passes no
+    ``--limit``, so ``discovery.limit`` caps the pinned targets; each pinned
+    selection must fit ``max_bytes_per_repo`` and the pair must fit the daily
+    byte budget and the disk high-water mark.
+    """
+    largest = max(model.selected_bytes for model in MODELS)
+    total = sum(model.selected_bytes for model in MODELS)
+    if config.discovery.limit < MIN_DISCOVERY_LIMIT:
+        raise LimitError(
+            f"discovery.limit is {config.discovery.limit}; the exercise needs at least {MIN_DISCOVERY_LIMIT}"
+        )
+    if config.discovery.max_bytes_per_repo < largest:
+        raise LimitError(
+            f"discovery.max_bytes_per_repo is {config.discovery.max_bytes_per_repo}; "
+            f"the larger pinned model needs {largest}"
+        )
+    if config.budgets.bytes_per_day < total:
+        raise LimitError(
+            f"budgets.bytes_per_day is {config.budgets.bytes_per_day}; the pinned pair needs {total}"
+        )
+    if config.budgets.disk_high_water_bytes < total:
+        raise LimitError(
+            f"budgets.disk_high_water_bytes is {config.budgets.disk_high_water_bytes}; "
+            f"the pinned pair needs {total}"
+        )
 
 
 def check_chains(config: Config, chain_id: ChainIdReader = rpc_chain_id) -> None:
@@ -327,6 +380,34 @@ def render_results(
     return all_registered
 
 
+def _secrets(config: Config | None) -> tuple[str, ...]:
+    if config is None:
+        return ()
+    values = (
+        config.chains.calibration.wallet_rpc_url,
+        config.chains.calibration.read_rpc_url,
+        config.chains.sepolia.wallet_rpc_url,
+        config.chains.sepolia.read_rpc_url,
+    )
+    return tuple(sorted({value for value in values if value}, key=len, reverse=True))
+
+
+def diagnostic(exc: BaseException, config: Config | None = None) -> str:
+    """One short line naming the failure, with RPC URLs and other URLs removed."""
+    if isinstance(exc, Refusal):
+        text = f"preview refused ({exc.kind}): {exc}"
+    elif isinstance(exc, (ConfigError, E2EError, ValueError, ArchiverError, OSError)):
+        text = f"{type(exc).__name__}: {exc}"
+    else:
+        text = f"{type(exc).__name__}: unexpected failure"
+    for secret in _secrets(config):
+        text = text.replace(secret, "<redacted>")
+    text = " ".join(redact(text).split())
+    if len(text) > DIAGNOSTIC_LIMIT:
+        text = text[: DIAGNOSTIC_LIMIT - 3] + "..."
+    return text
+
+
 def run(
     args: Sequence[str] | None = None,
     *,
@@ -341,9 +422,14 @@ def run(
     stream = sys.stdout if output is None else output
     try:
         parsed = _parser().parse_args(args)
+    except SystemExit as exc:
+        # Usage errors (including abbreviated --send) stop before any port is built.
+        return exc.code if isinstance(exc.code, int) else 2
+    config: Config | None = None
+    try:
         config_path = Path(parsed.config)
         config = config_loader(config_path)
-        if not parsed.send:
+        if parsed.send is not True:
             plan = {
                 "event": "plan",
                 "sendRequired": True,
@@ -357,6 +443,7 @@ def run(
             return 0
 
         config.validate_for_send()
+        check_limits(config)
         check_chains(config, chain_id)
         previews: list[tuple[TestModel, HfPreview]] = []
         preflight_seconds: dict[tuple[str, str], float] = {}
@@ -370,9 +457,16 @@ def run(
         archive = archive_runner(config_path, tuple(model.target for model in MODELS))
         registered = render_results(archive, preflight_seconds, stream)
         return 0 if registered and archive.exit_code == 0 else 1
-    except (ConfigError, E2EError, ValueError) as exc:
-        print(f"e2e error: {type(exc).__name__}: {exc}", file=sys.stderr)
+    except (ConfigError, E2EError, ValueError, Refusal) as exc:
+        print(f"e2e error: {diagnostic(exc, config)}", file=sys.stderr)
         return 2
+    except (ArchiverError, OSError) as exc:
+        # CLI failures, ambiguous CLI outcomes and transport errors: no traceback.
+        print(f"e2e error: {diagnostic(exc, config)}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # noqa: BLE001 - last-resort sanitized diagnostic
+        print(f"e2e error: {diagnostic(exc, config)}", file=sys.stderr)
+        return 1
 
 
 def main() -> int:
@@ -385,7 +479,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
-    "ArchiveResult", "CALIBRATION_CHAIN_ID", "E2EError", "MODELS", "MIN_PIECE_BYTES",
-    "PreflightError", "SEPOLIA_CHAIN_ID", "TestModel", "archiver_send", "check_chains",
-    "modelhub_previewer", "render_results", "rpc_chain_id", "run", "validate_previews",
+    "ArchiveResult", "CALIBRATION_CHAIN_ID", "E2EError", "LimitError", "MIN_DISCOVERY_LIMIT",
+    "MODELS", "MIN_PIECE_BYTES", "PreflightError", "SEPOLIA_CHAIN_ID", "TestModel",
+    "archiver_send", "check_chains", "check_limits", "diagnostic", "modelhub_previewer", "render_results", "rpc_chain_id", "run", "validate_previews",
 ]
