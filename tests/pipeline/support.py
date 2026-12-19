@@ -71,7 +71,8 @@ class PipelineCase(TestCase):
     def setUp(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        # Canonical: revision_dir resolves data_dir (macOS /tmp is /private/tmp).
+        self.base = Path(tmp.name).resolve()
         config = load_config(Path(__file__).resolve().parents[2] / "config/archiver.example.toml")
         self.config = replace(
             config,

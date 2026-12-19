@@ -43,7 +43,8 @@ class IngestCase(TestCase):
     def setUp(self) -> None:
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.base = Path(tmp.name)
+        # Canonical: revision_dir resolves data_dir (macOS /tmp is /private/tmp).
+        self.base = Path(tmp.name).resolve()
         self.data = self.base / "data"
         self.block = self.base / "deny"
         self.block.touch()
