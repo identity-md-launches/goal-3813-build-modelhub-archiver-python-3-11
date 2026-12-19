@@ -128,6 +128,9 @@ def build_engine_from(config: Config, ports: Ports) -> Engine:
             store, ledger, cli, ports.chain, ports.denylist,
             rpc_url=chain.wallet_rpc_url, sender=chain.sender_address,
             timeout=config.cli.timeout_seconds, registry=chain.registry_address,
+            # The daily ETH cap is enforced by bounding each write with the dedicated
+            # sender's balance (see publish/registry.py); never a fee estimate alone.
+            require_balance=True,
             # One lookup per run. Pending receipts stay ACTIVE for the next run;
             # no polling/sleep occurs in orchestration or fake-port tests.
             max_polls=1,

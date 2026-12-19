@@ -15,7 +15,9 @@ from modelhub_archiver.core.model import Row, Stage, Status
 from modelhub_archiver.core.ports import CliResult, Receipt, RegistryEvent
 from modelhub_archiver.ingest import revision_dir
 from modelhub_archiver.modelhub.commands import ZERO_BYTES32
-from modelhub_archiver.publish.registry import CREATE, HEAD, PUSH, VERIFY, RegistryStep
+from modelhub_archiver.publish.registry import (
+    CREATE, DEFAULT_CREATE_GAS, HEAD, PUSH, VERIFY, RegistryStep,
+)
 from modelhub_archiver.state import Budget
 from modelhub_archiver.testing.fakes import (
     FakeCliRunner, FakeRegistryChain, commit_pushed, registry_receipt, repo_created,
@@ -53,7 +55,7 @@ class VerificationCase(PublishCase):
         return RegistryStep(
             self.store, self.ledger, self.runner, self.chain, self.deny,
             rpc_url="http://wallet.example", sender=SENDER, timeout=60, registry=registry,
-            sleep=lambda _: None, max_polls=1,
+            sleep=lambda _: None, max_polls=1, require_balance=False,
         )
 
     def row(self, commit: str = "a" * 40) -> Row:
@@ -70,7 +72,7 @@ class VerificationCase(PublishCase):
         self.chain.queue("repo_id_of", read, SLUG)
         if read != ZERO_BYTES32:
             self.chain.queue("repo_exists", exists, REPO_ID)
-        self.chain.queue("estimate_fee_wei", 1000, 600_000)
+        self.chain.queue("estimate_fee_wei", 1000, DEFAULT_CREATE_GAS)
         self.runner.queue(("repo", "create"), create_reply(TX1))
         self.chain.queue("receipt", receipt, TX1)
 
@@ -231,7 +233,7 @@ class EvidenceTests(VerificationCase):
         out = RegistryStep(
             self.store, self.ledger, self.runner, self.chain, self.deny,
             rpc_url="http://wallet.example", sender=SENDER, timeout=60, registry=OTHER,
-            sleep=lambda _: None, max_polls=1,
+            sleep=lambda _: None, max_polls=1, require_balance=False,
         ).run(self.row(), send=True)
         self.assertEqual(out.status, Status.BLOCKED)
 
@@ -362,6 +364,7 @@ class CleanupTests(pipe.PipelineCase):
         self.chain.queue("head_of", pipe.HEAD1, pipe.REPO_ID)
         self.chain.queue("head_of", pipe.HEAD2, pipe.REPO_ID)
         self.chain.queue("estimate_fee_wei", 1000)
+        self.chain.queue("balance_wei", pipe.WALLET_WEI, pipe.SENDER)
         self.chain.queue("receipt", receipt, pipe.PUSH_TX)
         self.cli.queue(["commit", "push"], CliResult(0, dict(
             sent=True, method="pushCommit", to=pipe.REGISTRY, txHash=pipe.PUSH_TX), ""))
@@ -395,6 +398,7 @@ class CleanupTests(pipe.PipelineCase):
         self.chain.queue("repo_exists", True, pipe.REPO_ID)
         self.chain.queue("head_of", pipe.HEAD1, pipe.REPO_ID)
         self.chain.queue("estimate_fee_wei", 1000)
+        self.chain.queue("balance_wei", pipe.WALLET_WEI, pipe.SENDER)
         self.chain.queue("receipt", None, pipe.PUSH_TX)
         self.cli.queue(["commit", "push"], CliResult(0, dict(
             sent=True, method="pushCommit", to=pipe.REGISTRY, txHash=pipe.PUSH_TX), ""))

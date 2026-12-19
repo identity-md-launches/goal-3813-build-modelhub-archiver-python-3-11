@@ -30,6 +30,7 @@ from modelhub_archiver.core.ports import CliResult, Model, Receipt
 from modelhub_archiver.ingest import revision_dir
 from modelhub_archiver.modelhub.commands import ZERO_BYTES32
 from modelhub_archiver.pipeline import Engine, Ports, build_engine_from
+from modelhub_archiver.publish.registry import DEFAULT_CREATE_GAS, DEFAULT_PUSH_GAS
 from modelhub_archiver.state import Event, StateStore
 from tests.calibration.fakes import FakeCalibration
 from modelhub_archiver.testing.fakes import (
@@ -369,14 +370,22 @@ class ScenarioCase(TestCase):
 
     def queue_registry(self, repo: str = REPO, *, existing: bool = False, parent: str = ZERO_BYTES32,
                        head: str = HEAD1, tx: str = PUSH_TX, cid: str = CID,
-                       stop: bool = False, pending: bool = False) -> None:
+                       stop: bool = False, pending: bool = False,
+                       sender_balance: int | None = None) -> None:
+        """Script one registry publication. ``sender_balance`` is the dedicated sender's
+        balance at the first read; by default exactly what this revision's writes
+        cost, and every write is bounded by it (publish/registry.py)."""
+        balance = sender_balance if sender_balance is not None else (
+            PUSH_COST if existing else CREATE_COST + PUSH_COST)
         self.chain.queue("repo_id_of", REPO_ID if existing else ZERO_BYTES32, "archive/" + repo)
         wallet = ["--rpc-url", self.config.chains.sepolia.wallet_rpc_url,
                   "--from", SENDER, "--registry", REGISTRY, "--send"]
         if existing:
             self.chain.queue("repo_exists", True, REPO_ID)
         else:
-            self.chain.queue("estimate_fee_wei", CREATE_COST, 600_000)
+            self.chain.queue("estimate_fee_wei", CREATE_COST, DEFAULT_CREATE_GAS)
+            self.chain.queue("balance_wei", balance, SENDER)
+            balance -= CREATE_COST
             if stop:
                 return
             self.chain.queue("receipt", registry_receipt(
@@ -387,7 +396,8 @@ class ScenarioCase(TestCase):
                             CliResult(0, dict(sent=True, method="createRepo", to=REGISTRY,
                                               txHash=CREATE_TX, repoId=REPO_ID), ""))
         self.chain.queue("head_of", parent, REPO_ID)
-        self.chain.queue("estimate_fee_wei", PUSH_COST, 1_500_000)
+        self.chain.queue("estimate_fee_wei", PUSH_COST, DEFAULT_PUSH_GAS)
+        self.chain.queue("balance_wei", balance, SENDER)
         if stop:
             return
         self.chain.queue("receipt", None if pending else registry_receipt(

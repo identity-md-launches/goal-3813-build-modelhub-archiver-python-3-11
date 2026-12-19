@@ -42,8 +42,9 @@ class Recovery:
     With ``registry`` (the engine's RegistryStep) every saved hash goes through
     RegistryStep.reconcile: the same receipt-event verification as a fresh send, so
     a mined push registers only with verified RepoCreated/CommitPushed evidence.
-    Without it, receipts are only charged (once) and logged; nothing advances, and
-    the RegistryStep verifies them on its next run.
+    Without it, receipts are only charged (once, in the receipt block's UTC day,
+    together with the reservation and the mined/reverted event) and logged; nothing
+    advances, and the RegistryStep verifies them on its next run. Nothing here sends.
     """
 
     store: StateStore

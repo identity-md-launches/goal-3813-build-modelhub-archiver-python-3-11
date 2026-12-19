@@ -9,8 +9,11 @@ Three windowed budgets, all in base units and UTC windows from the injected Cloc
 ``reserve`` books an amount before a spend and raises BudgetReached when the
 window's settled spend + every open reservation + the amount would exceed the cap.
 Reaching the cap exactly is allowed; a zero cap refuses any positive amount.
-``settle`` turns a reservation into spend counted in the window it settles in;
-``release`` drops it. Open reservations are stored, so they survive a crash and keep
+``settle`` turns a reservation into spend counted in the window it settles in (or in
+the window of an explicit ``at``, e.g. a receipt's block time); ``charge`` books spend
+that had no open reservation, once per ref; ``release`` drops a reservation.
+``pending`` is the sum of open reservations of a budget (the exposure of sends whose
+cost is not known yet). Open reservations are stored, so they survive a crash and keep
 counting, in every later window too, until they are settled or released.
 
 ``check_disk`` guards the local disk high-water mark (``disk_high_water_bytes``).
@@ -188,14 +191,19 @@ class BudgetLedger:
             )
         return self._get(ref)
 
-    def settle(self, ref: str, actual: int) -> Reservation:
-        """Record actual spend for ref in the current window and close it.
+    def pending(self, budget: Budget) -> int:
+        """Sum of the open reservations of budget, in every window."""
+        return self._reserved(Budget(budget))
+
+    def settle(self, ref: str, actual: int, at: datetime | None = None) -> Reservation:
+        """Record actual spend for ref and close it, in the window of ``at`` (default:
+        now).
 
         actual may exceed the reserved amount: what was spent is what counts.
         """
         if isinstance(actual, bool) or not isinstance(actual, int) or actual < 0:
             raise ValueError("actual must be a non-negative int")
-        now = self._now()
+        now = self._now() if at is None else utc(at)
         with self.store.transaction() as conn:
             current = self._open(conn_ref=ref)
             conn.execute(
@@ -204,6 +212,28 @@ class BudgetLedger:
                 (SETTLED, str(actual), now.isoformat(), window_of(current.budget, now), ref),
             )
         return self._get(ref)
+
+    def charge(self, budget: Budget, ref: str, actual: int, at: datetime) -> bool:
+        """Book spend with no open reservation as settled under ref, in the window of
+        ``at``. Returns False (and books nothing) when ref already exists."""
+        budget = Budget(budget)
+        if budget not in WINDOWED:
+            raise ValueError(f"{budget} is not a windowed budget")
+        if isinstance(actual, bool) or not isinstance(actual, int) or actual < 0:
+            raise ValueError("actual must be a non-negative int")
+        if not ref:
+            raise ValueError("ref must not be empty")
+        moment = utc(at)
+        with self.store.transaction() as conn:
+            if conn.execute("SELECT 1 FROM reservations WHERE ref = ?", (ref,)).fetchone():
+                return False
+            conn.execute(
+                "INSERT INTO reservations (ref, budget, amount, actual, state, reserved_at,"
+                " closed_at, closed_window) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (ref, budget.value, "0", str(actual), SETTLED, moment.isoformat(),
+                 moment.isoformat(), window_of(budget, moment)),
+            )
+        return True
 
     def release(self, ref: str) -> Reservation:
         """Drop an open reservation without spend."""

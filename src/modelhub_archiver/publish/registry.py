@@ -9,13 +9,31 @@ Order of work for one row:
 4. Re-read ``head_of`` as the parent and ``commit push`` the pinned bundle CID, then
    wait for its receipt and verify it.
 
-Every send first reserves ``estimate_fee_wei(gas_limit)`` in the gas-per-day budget and,
-with ``require_balance``, refuses unless the sender's balance covers it and lies within
-what is left of that budget. Before sending an intent event is written with the
-authorisation context (chain, sender, registry, repo id, slug or parent and CID); the tx
-hash is saved as an event right after the CLI returns it, before waiting. A receipt
-settles the reservation once, with gas used x effective gas price, a revert included,
-in the receipt's UTC day.
+Daily ETH gas cap (``eth_gas_per_day``). The CLI hands fees to the wallet behind
+``--rpc-url``, so a fee estimate cannot cap what a write may cost. With
+``require_balance`` (the default, and what the production build uses) each write is
+bounded by the dedicated sender's balance instead:
+
+* read ``estimate_fee_wei(gas_limit)`` and ``balance_wei(sender)`` first; a failed
+  read reserves nothing and leaves the row ACTIVE for the next run;
+* capacity = balance - pending, where pending is every open gas reservation (sent
+  writes whose cost is not settled yet). No write can spend more than the balance,
+  so pending + capacity covers everything the wallet can still spend;
+* stop with BudgetReached before anything is written or dispatched when capacity is
+  zero or less, below the fee estimate (insufficient), or above what is left of the
+  day's allowance (excessive: the wallet could outspend the cap);
+* otherwise reserve the whole capacity and write the intent event in one database
+  transaction, then dispatch the CLI. A CLI failure (nothing sent) releases the hold
+  together with a ``failed`` event; an uncertain send keeps it and is never replayed.
+
+This holds only while the sender wallet is used by this archiver alone, one run at a
+time, and is not topped up between the balance read and the receipt. Reservation
+ids carry an attempt number and are never reused once closed.
+
+A receipt settles once per mined hash, a revert included: gas used x effective gas
+price, in the receipt block's UTC day, together with the reservation and the
+``mined``/``reverted`` event in one transaction (fresh sends and Recovery alike). A
+mined hash whose hold is no longer open is charged under ``sepolia-tx:<hash>``.
 
 Verification (one path for fresh sends, pending hashes and recovery): a mined receipt
 counts only when it was served by Sepolia, signed by the configured sender, sent to the
@@ -42,7 +60,6 @@ import re
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import NamedTuple, NoReturn
 
 from ..core.errors import AmbiguousOutcome, ArchiverError, BudgetReached
@@ -51,12 +68,12 @@ from ..core.ports import CliRunner, Denylist, Receipt, RegistryChain, Step
 from ..modelhub.commands import (
     ZERO_BYTES32, CliFailure, RegistryTx, commit_push_send, repo_create_send,
 )
-from ..state.budgets import Budget, BudgetLedger
+from ..state.budgets import OPEN, Budget, BudgetLedger
 from ..state.store import EVENT_INTENT, Event, StateStore
 
 __all__ = [
     "CREATE", "HEAD", "PUSH", "VERIFY", "PendingReceipt", "RegistryStep", "Reverted",
-    "Unverified", "DEFAULT_CREATE_GAS", "DEFAULT_PUSH_GAS", "SEPOLIA_CHAIN_ID",
+    "Unverified", "DEFAULT_CREATE_GAS", "MANUAL_CREATE_GAS_USED", "DEFAULT_PUSH_GAS", "SEPOLIA_CHAIN_ID",
     "settle_receipt",
 ]
 
@@ -78,8 +95,10 @@ _EVENT_OF = {CREATE: "RepoCreated", PUSH: "CommitPushed"}
 _ADDRESS = re.compile(r"0x[0-9a-fA-F]{40}")
 _BYTES32 = re.compile(r"0x[0-9a-f]{64}")
 
-#: Gas limits used to estimate fees (the manual run's push used about 1.15M gas).
-DEFAULT_CREATE_GAS = 600_000
+#: Gas limits used to estimate fees. The manual run's create used 829471 gas and its
+#: push about 1.15M; both limits leave headroom above those.
+MANUAL_CREATE_GAS_USED = 829_471
+DEFAULT_CREATE_GAS = 1_250_000
 DEFAULT_PUSH_GAS = 1_500_000
 
 
@@ -94,6 +113,10 @@ class Reverted(Exception):
 class Unverified(Exception):
     """A mined registry write lacks the expected receipt evidence, or contradicts it.
     The row stays blocked for reconciliation; nothing is re-sent."""
+
+
+class _ReadFailed(Exception):
+    """A chain read needed before a send failed; nothing was reserved or sent."""
 
 
 class _Denied(Exception):
@@ -114,19 +137,12 @@ class _Phase(NamedTuple):
 _NO_PHASE = _Phase(None, None, None, False, False, {})
 
 
-@dataclass(frozen=True)
-class _ReceiptClock:
-    at: datetime
-
-    def now(self) -> datetime:
-        return self.at
-
-
 def settle_receipt(store: StateStore, ledger: BudgetLedger, row: Row, stage: str,
                    tx: str, ref: str | None, receipt: Receipt) -> None:
     """Charge a mined receipt's gas once (a revert included) and log mined/reverted.
 
-    The open reservation, if any, is settled in the receipt's UTC day; ledger and
+    The open reservation, if any, is settled in the receipt's UTC day; without an
+    open one the cost is charged under ``sepolia-tx:<hash>`` in that day. Ledger and
     event are written in one transaction. A tx already settled is left alone.
     """
     cost = receipt.gas_used * receipt.effective_gas_price
@@ -135,11 +151,11 @@ def settle_receipt(store: StateStore, ledger: BudgetLedger, row: Row, stage: str
     with store.transaction():
         if _settled(store.events(row.repo, row.hf_commit), stage, tx) is not None:
             return
-        if ref is not None:
-            held = ledger.get(ref)
-            if held is not None and held.state == "open":
-                BudgetLedger(store, ledger.budgets,
-                             _ReceiptClock(receipt.block_time)).settle(ref, cost)
+        held = ledger.get(ref) if ref is not None else None
+        if ref is not None and held is not None and held.state == OPEN:
+            ledger.settle(ref, cost, at=receipt.block_time)
+        else:
+            ledger.charge(Budget.GAS, f"sepolia-tx:{tx}", cost, receipt.block_time)
         now = store.now()
         store.log_event(row.repo, row.hf_commit, stage, now, now,
                         MINED if receipt.status == 1 else REVERTED,
@@ -159,7 +175,7 @@ class RegistryStep(Step):
         sender: str,
         timeout: int,
         registry: str | None = None,
-        require_balance: bool = False,
+        require_balance: bool = True,
         create_gas_limit: int = DEFAULT_CREATE_GAS,
         push_gas_limit: int = DEFAULT_PUSH_GAS,
         sleep: Callable[[float], None] = time.sleep,
@@ -243,7 +259,7 @@ class RegistryStep(Step):
                  raise_ambiguous: bool = False) -> tuple[Row, bool]:
         try:
             return work(), True
-        except PendingReceipt as exc:
+        except (PendingReceipt, _ReadFailed) as exc:
             return self._store.set_error(row, str(exc), Status.ACTIVE), False
         except AmbiguousOutcome as exc:
             if raise_ambiguous:
@@ -367,27 +383,41 @@ class RegistryStep(Step):
 
     def _send(self, row: Row, stage: str, gas_limit: int, context: dict[str, object],
               action: Callable[[], RegistryTx]) -> str:
-        fee = self._chain.estimate_fee_wei(gas_limit)
-        attempt = sum(1 for e in self._events(row) if e.stage == stage
-                      and e.kind == EVENT_INTENT)
-        ref = f"sepolia:{row.repo}@{row.hf_commit}:{stage}:{attempt}"
-        self._ledger.reserve(Budget.GAS, fee, ref)
-        if self._require_balance:
-            left = self._ledger.status(Budget.GAS).remaining
-            balance = self._chain.balance_wei(self._sender)
-            if balance < fee or balance > left + fee:
-                self._ledger.release(ref)
-                raise BudgetReached(Budget.GAS.value)
-        intent: dict[str, object] = {"ref": ref, "parent": None, "fee": fee}
-        intent.update(context)
-        intent.update({"chain_id": self._chain_id, "sender": self._sender.lower(),
-                       "registry": None if self._registry is None else self._registry.lower()})
-        self._store.log_intent(row.repo, row.hf_commit, stage, json.dumps(intent))
+        try:
+            fee = self._chain.estimate_fee_wei(gas_limit)
+            balance = self._chain.balance_wei(self._sender) if self._require_balance else 0
+        except (ArchiverError, OSError) as exc:
+            raise _ReadFailed(f"{stage}: chain read failed before send: "
+                              f"{type(exc).__name__}: {exc}") from exc
+        if not _amount(fee) or not _amount(balance):
+            raise _ReadFailed(f"{stage}: chain read returned an invalid amount")
+        ref = self._new_ref(row, stage)
+        with self._store.transaction():
+            # Guard, reservation and intent commit together or not at all.
+            pending = self._ledger.pending(Budget.GAS)
+            if self._require_balance:
+                hold = balance - pending
+                left = self._ledger.status(Budget.GAS).remaining
+                if hold <= 0 or hold < fee or hold > left:
+                    raise BudgetReached(Budget.GAS.value)
+            else:
+                hold = fee
+            self._ledger.reserve(Budget.GAS, hold, ref)
+            intent: dict[str, object] = {"ref": ref, "parent": None, "fee": fee,
+                                         "gas_limit": gas_limit, "hold": hold}
+            if self._require_balance:
+                intent.update({"balance": balance, "pending": pending})
+            intent.update(context)
+            intent.update({"chain_id": self._chain_id, "sender": self._sender.lower(),
+                           "registry": None if self._registry is None
+                           else self._registry.lower()})
+            self._store.log_intent(row.repo, row.hf_commit, stage, json.dumps(intent))
         try:
             result = action()
         except CliFailure as exc:  # nothing was sent
-            self._ledger.release(ref)
-            self._event(row, stage, FAILED, {"ref": ref, "error": str(exc)})
+            with self._store.transaction():
+                self._ledger.release(ref)
+                self._event(row, stage, FAILED, {"ref": ref, "error": str(exc)})
             raise
         if result.tx_hash is None:
             raise AmbiguousOutcome(f"{stage}: the CLI returned no tx hash")
@@ -396,6 +426,17 @@ class RegistryStep(Step):
             sent["repo_id"] = result.repo_id.lower()
         self._event(row, stage, SENT, sent)
         return result.tx_hash
+
+    def _new_ref(self, row: Row, stage: str) -> str:
+        """A reservation id never used before: one attempt number per intent, skipped
+        forward past any id the ledger already holds."""
+        attempt = sum(1 for e in self._events(row) if e.stage == stage
+                      and e.kind == EVENT_INTENT)
+        while True:
+            ref = f"sepolia:{row.repo}@{row.hf_commit}:{stage}:{attempt}"
+            if self._ledger.get(ref) is None:
+                return ref
+            attempt += 1
 
     def _confirm(self, row: Row, stage: str, phase: _Phase,
                  expect: tuple[str, ...] | tuple[str | None, str | None, str],
@@ -575,6 +616,10 @@ def _settled(events: list[Event], stage: str, tx: str) -> str | None:
                 and _detail(event).get("tx") == tx):
             return event.outcome
     return None
+
+
+def _amount(value: object) -> bool:
+    return type(value) is int and value >= 0
 
 
 def _detail(event: Event) -> dict[str, object]:

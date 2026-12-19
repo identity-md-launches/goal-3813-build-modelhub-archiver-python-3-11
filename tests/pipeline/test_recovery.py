@@ -187,6 +187,7 @@ class RecoveryTests(PipelineCase):
         self.chain.queue("head_of", HEAD1)
         self.chain.queue("head_of", "0x" + "99" * 32)
         self.chain.queue("estimate_fee_wei", 1000)
+        self.chain.queue("balance_wei", 10**6, SENDER)
         self.chain.queue("receipt", pushed(gas=20, price=3), PUSH_TX)
         self.cli.queue(["commit", "push"], CliResult(0, dict(
             sent=True, to=REGISTRY, method="pushCommit", txHash=PUSH_TX), ""))

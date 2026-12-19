@@ -30,6 +30,8 @@ REPO_ID = "0x" + "11" * 32
 HEAD1, HEAD2 = "0x" + "22" * 32, "0x" + "33" * 32
 CREATE_TX, PUSH_TX, NEXT_TX = ("0x" + c * 64 for c in ("4", "5", "6"))
 SENDER, REGISTRY = "0x" + "77" * 20, "0x" + "88" * 20
+#: The dedicated Sepolia sender's balance: above each fee estimate, within the caps.
+WALLET_WEI = 10**6
 DIGEST = hashlib.sha256(b"{}").hexdigest()
 
 
@@ -162,6 +164,7 @@ class PipelineCase(TestCase):
         else:
             self.chain.queue("repo_id_of", REPO_ID, slug)
             self.chain.queue("estimate_fee_wei", 1000)
+            self.chain.queue("balance_wei", WALLET_WEI, SENDER)
             self.chain.queue("receipt", registry_receipt(
                 1, 10, 3, NOW, sender=SENDER, registry=REGISTRY,
                 events=[repo_created(REGISTRY, REPO_ID, SENDER, slug)]), CREATE_TX)
@@ -170,6 +173,7 @@ class PipelineCase(TestCase):
         self.chain.queue("head_of", parent, REPO_ID)
         self.chain.queue("head_of", head, REPO_ID)
         self.chain.queue("estimate_fee_wei", 1000)
+        self.chain.queue("balance_wei", WALLET_WEI, SENDER)
         self.chain.queue("receipt", registry_receipt(
             1, 20, 3, NOW, sender=SENDER, registry=REGISTRY,
             events=[commit_pushed(REGISTRY, REPO_ID, head, parent, SENDER, CID)]), tx)
