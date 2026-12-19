@@ -2,6 +2,8 @@
 
 Stdout and stderr are captured, the one JSON object on stdout is parsed whatever the
 exit code, and RPC URLs are kept out of log records, error messages and returned stderr.
+Logged arguments (endpoint and tracker URLs included) and stderr also pass through
+``core.diagnostics.sanitize``, which masks URLs and labelled credentials.
 """
 
 import json
@@ -10,6 +12,7 @@ import shlex
 import subprocess
 from collections.abc import Callable, Mapping, Sequence
 
+from ..core.diagnostics import sanitize
 from ..core.ports import CliResult, CliRunner
 
 __all__ = ["REDACTED", "Spawn", "SubprocessRunner", "parse_stdout", "redact_args", "rpc_urls"]
@@ -117,7 +120,7 @@ class SubprocessRunner(CliRunner):
         if timeout <= 0:
             raise ValueError("timeout must be positive seconds")
         arguments = [str(arg) for arg in args]
-        shown = self._scrub(shlex.join(redact_args(arguments)), arguments)
+        shown = sanitize(self._scrub(shlex.join(redact_args(arguments)), arguments))
         logger.info("modelhub %s", shown)
         try:
             done = self._spawn([*self._command, *arguments], float(timeout), self._env)
@@ -129,7 +132,9 @@ class SubprocessRunner(CliRunner):
             raise OSError(
                 f"cannot start {self._command[0]}: {type(exc).__name__}"
             ) from None
-        stderr = self._scrub(bytes(done.stderr or b"").decode("utf-8", "replace"), arguments)
+        stderr = sanitize(
+            self._scrub(bytes(done.stderr or b"").decode("utf-8", "replace"), arguments)
+        )
         if len(stderr) > _STDERR_LIMIT:
             stderr = stderr[-_STDERR_LIMIT:]
         parsed = parse_stdout(bytes(done.stdout or b""))

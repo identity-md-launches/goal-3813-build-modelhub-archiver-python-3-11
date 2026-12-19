@@ -28,7 +28,7 @@ are guarded against accidental use.
 | `LocalFileRetentionScenarios` | Seeded model files and watch-folder torrents remain; completed verified work without seeding is removed; unrelated files survive; mismatches/incomplete uploads retain data. |
 | `LicenceRefusalScenarios` | Refusal in preview or download is durable, logged and never overridden; other models continue; refused rows cannot be rearmed; download reservations are released. |
 | `StatusRetryReportScenarios` | Status, retry and JSON report observe one persistent database; retry resumes the failed stage; costs, IDs, UTC timestamps and totals are preserved; read commands do not call external ports. |
-| `OutputRedactionScenarios` | Wallet URLs and bearer diagnostics stay out of output and stored errors; signing flags contain only wallet RPC settings; labelled API-key diagnostics have the known defect below. |
+| `OutputRedactionScenarios` | Wallet URLs and bearer diagnostics stay out of output and stored errors; signing flags contain only wallet RPC settings; a labelled `api_key=` value in CLI stderr is masked in run/status/report/retry output, stored errors and event details. |
 
 The six checkpoint tests interrupt only after committed stage and event writes.
 They do not emulate a hard kill inside every filesystem or SQLite instruction.
@@ -85,17 +85,6 @@ The granular `queue_*` methods in `support.py` script individual stages without
 fabricating database state. All `test_*` methods take only `self` and return `None`.
 The class names above identify the discovered test groups.
 
-## Expected failure owned by another part
-
-`OutputRedactionScenarios.test_labelled_api_key_diagnostic_is_not_exposed_in_any_output`
-is marked `unittest.expectedFailure`. `src/modelhub_archiver/pipeline/_redact.py:13`
-only masks URLs, Bearer tokens and compact JWTs. CLI stderr containing a labelled
-`api_key=` value reaches the stored error and run/status/report output. The test
-uses a noncredential canary and asserts the intended no-disclosure behavior. It
-failed at `tests/scenarios/test_output.py:74` before the expected-failure marker
-was added. Remove the marker when the redactor's owner fixes the behavior; an
-unexpected success will fail unittest checks in the meantime.
-
 ## Validation record
 
 All Python commands used `-B`. The check commands set `TMPDIR` to the permitted
@@ -108,9 +97,8 @@ dependencies were kept separate in permitted temporary/scratch space.
 | Command | Result |
 | --- | --- |
 | `python3 -B tools/check.py scenarios` (initial resume/budgets) | Exit 0: 21 passed, 0 failed. |
-| `python3 -B tools/check.py scenarios` (all assertions initially active) | Exit 1: 42 passed, 1 failed, at the API-key assertion above. |
-| `python3 -B tools/check.py all` | Exit 0: 307 passed, 0 unexpected failures, 1 expected failure (308 total). |
-| `python3 -B -m pytest -q -p no:cacheprovider tests` (detached copy) | Exit 0: 307 passed, 0 failed, 1 xfailed; 169 subtests passed. |
+| `python3 -B tools/check.py scenarios` (all assertions initially active) | Exit 1: 42 passed, 1 failed, at the labelled API-key assertion (since fixed). |
+| `python3.11 -B tools/check.py redaction scenarios modelhub state` (after the redaction fix) | Exit 0: the API-key scenario is a normal passing test; no expected failures remain. |
 | `python3 -B -m mypy --strict --no-incremental --cache-dir=/dev/null src` (detached copy) | Exit 0: 37 source files checked, 0 errors. |
 
 Validation used Python 3.13.5, pytest 9.2.0 and mypy 2.5.0. No production files were

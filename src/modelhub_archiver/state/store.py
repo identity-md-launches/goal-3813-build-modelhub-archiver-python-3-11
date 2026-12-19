@@ -22,6 +22,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, NamedTuple
 
+from ..core.diagnostics import sanitize, sanitize_detail
 from ..core.errors import ArchiverError
 from ..core.model import Row, Stage, Status
 from ..core.ports import Clock
@@ -366,7 +367,8 @@ class StateStore:
             "INSERT INTO history (repo, hf_commit, at, action, stage, status, detail)"
             " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (row.repo, row.hf_commit, _iso(self.now()), action,
-             row.stage.value, row.status.value, detail),
+             row.stage.value, row.status.value,
+             None if detail is None else sanitize_detail(detail)),
         )
 
     def _write(
@@ -381,6 +383,10 @@ class StateStore:
             raise StaleRow(
                 f"{expected.repo}@{expected.hf_commit}: stored row differs from the one given"
             )
+        if new.last_error is not None:
+            # Untrusted diagnostic text is masked before it becomes durable; the
+            # returned row is the stored one, so the next write is not stale.
+            new = replace(new, last_error=sanitize(new.last_error))
         columns = self._columns(new)
         assignments = ", ".join(f"{name} = :{name}" for name in columns)
         conn.execute(
@@ -552,7 +558,7 @@ class StateStore:
         with self.transaction() as conn:
             conn.execute(
                 "INSERT OR IGNORE INTO tombstones (repo, reason, at) VALUES (?, ?, ?)",
-                (repo, reason, _iso(self.now())),
+                (repo, sanitize(reason), _iso(self.now())),
             )
 
     def has_tombstone(self, repo: str) -> bool:
@@ -574,7 +580,7 @@ class StateStore:
                 "INSERT INTO events (repo, hf_commit, stage, kind, started_at, ended_at,"
                 " outcome, detail) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (repo, hf_commit, str(stage), kind, _iso(started_at), _iso(ended_at),
-                 outcome, detail),
+                 outcome, sanitize_detail(detail)),
             )
             return int(cursor.lastrowid or 0)
 

@@ -1,7 +1,5 @@
 """Operator output must not disclose wallet endpoints or credential diagnostics."""
 
-from unittest import expectedFailure
-
 from modelhub_archiver.core.ports import CliResult
 
 from .support import CREATE_TX, PUSH_TX, REPO, ScenarioCase
@@ -59,9 +57,8 @@ class OutputRedactionScenarios(ScenarioCase):
         self.assertIn("<url>", self.output())
         self.assertIn("<redacted>", self.output())
 
-    @expectedFailure
     def test_labelled_api_key_diagnostic_is_not_exposed_in_any_output(self) -> None:
-        """src/modelhub_archiver/pipeline/_redact.py:13: labelled api_key values leak."""
+        """CLI stderr with a labelled api_key value is masked everywhere it surfaces."""
         marker = "SCENARIO_API_CREDENTIAL_CANARY"
         self.queue_preview()
         self.queue_download()
@@ -75,3 +72,7 @@ class OutputRedactionScenarios(ScenarioCase):
         self.assertEqual(self.invoke("retry", REPO).code, 0)
         self.report()
         self.assertNotIn(marker, self.output())
+        durable = "\n".join(event.detail for event in self.events())
+        self.assertNotIn(marker, durable)
+        self.assertNotIn(marker, str(self.row()["last_error"]))
+        self.assertIn("api_key=<redacted>", self.output())

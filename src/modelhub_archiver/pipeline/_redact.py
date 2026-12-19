@@ -3,19 +3,18 @@
 import re
 from collections.abc import Sequence
 
+from ..core.diagnostics import sanitize
 from ..core.ports import CliResult, CliRunner
 
-_URL = re.compile(r"[a-z][a-z0-9+.-]*://[^\s<>\"']+", re.IGNORECASE)
-_JWT = re.compile(r"(?<![\w-])[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?![\w-])")
-_BEARER = re.compile(r"\bBearer\s+[^\s,;\"']+", re.IGNORECASE)
 
 
 def redact(message: str, *, limit: int | None = 2000) -> str:
-    """Remove URLs, bearer credentials and compact JWTs before truncating."""
-    safe = _URL.sub("<url>", message)
-    safe = _BEARER.sub("Bearer <redacted>", safe)
-    safe = _JWT.sub("<redacted>", safe)
-    return safe if limit is None else safe[:limit]
+    """Mask URLs, bearer credentials, JWTs and labelled secrets, then truncate.
+
+    The rules live in ``core.diagnostics`` so the runner and the state store
+    apply the same ones without importing the pipeline package.
+    """
+    return sanitize(message, limit=limit)
 
 
 class SafeCli(CliRunner):

@@ -127,3 +127,49 @@ class RunnerTests(TestCase):
         result = SubprocessRunner(spawn=spawn).run(["x"], 1)
         self.assertLessEqual(len(result.stderr), 16_000)
         self.assertTrue(result.stderr.endswith("error: last\n"))
+
+
+MARKER = "RUNNER_REDACTION_MARKER"
+
+
+class RunnerDiagnosticTests(TestCase):
+    """Endpoint, tracker and labelled diagnostics never reach logs or returned stderr."""
+
+    args = ["torrent", "create", "m.json", "files",
+            "--tracker", f"https://tracker.invalid/announce?passkey={MARKER}",
+            "--tracker", "udp://open.tracker.invalid:1337/announce",
+            "--endpoint", f"https://user:{MARKER}@kubo.invalid/api/v0",
+            "--api-key", MARKER, "--write-manifest", "t.json"]
+
+    def test_endpoint_and_tracker_arguments_are_masked_in_logs_only(self):
+        stderr = (f"warning: api_key={MARKER}\nAuthorization: Bearer {MARKER}\n"
+                  f"error: upload failed: {{\"access_token\": \"{MARKER}\"}}\n").encode()
+        spawn = Spawn(stdout=b'{"ok": true}', stderr=stderr, code=1)
+        with self.assertLogs(LOGGER, "DEBUG") as logs:
+            result = SubprocessRunner(spawn=spawn).run(self.args, 60)
+        text = "\n".join(logs.output)
+        self.assertNotIn(MARKER, text)
+        self.assertNotIn(MARKER, result.stderr)
+        self.assertIn("--tracker", text)
+        self.assertIn("m.json", text)
+        self.assertIn("error: upload failed:", result.stderr.splitlines()[-1])
+        self.assertEqual(result.json, {"ok": True})
+        # The child still receives every argument unchanged.
+        self.assertEqual(spawn.calls[0][0][1:], self.args)
+
+    def test_timeout_and_start_failure_paths_do_not_echo_arguments(self):
+        for outcome in (subprocess.TimeoutExpired(["modelhub"], 3),
+                        PermissionError(13, f"denied api_key={MARKER}")):
+            with self.subTest(outcome=type(outcome).__name__):
+                runner = SubprocessRunner(spawn=Spawn(outcome=outcome))
+                with self.assertLogs(LOGGER, "INFO") as logs, self.assertRaises(OSError) as error:
+                    runner.run(self.args, 3)
+                self.assertNotIn(MARKER, str(error.exception))
+                self.assertNotIn(MARKER, "\n".join(logs.output))
+                self.assertIsNone(error.exception.__cause__)
+
+    def test_identifiers_survive(self):
+        tx, cid = "0x" + "ab" * 32, "bafkreiet5yke4muhclkxo224lv77imzbqmmjbhr6apd4ibzd3oshc4zyze"
+        stderr = f"sent {tx} for {cid} infoHash {'c' * 40}\n".encode()
+        result = SubprocessRunner(spawn=Spawn(stderr=stderr)).run(["pin"], 5)
+        self.assertEqual(result.stderr, stderr.decode())
