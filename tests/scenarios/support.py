@@ -31,6 +31,7 @@ from modelhub_archiver.ingest import revision_dir
 from modelhub_archiver.modelhub.commands import ZERO_BYTES32
 from modelhub_archiver.pipeline import Engine, Ports, build_engine_from
 from modelhub_archiver.state import Event, StateStore
+from tests.calibration.fakes import FakeCalibration
 from modelhub_archiver.testing.fakes import (
     FakeBundlePublisher, FakeCliRunner, FakeClock, FakeDisk, FakeHubClient, FakeRegistryChain,
 )
@@ -168,8 +169,12 @@ class ScenarioCase(TestCase):
         self.clock = MovingClock()
         self.disk = AvailableDisk()
         self.publisher = FakeBundlePublisher()
+        # The payer holds exactly one deposit; the Pay account starts empty and each
+        # funded upload locks its whole verified deposit (FUND_TX moves DEPOSIT).
+        self.calibration = FakeCalibration(wallet=DEPOSIT, deposits={FUND_TX: DEPOSIT})
         self.ports = Ports(self.hub, self.cli, self.chain, self.clock, self.disk,
-                           FileDenylist(self.config.paths.denylist), self.publisher)
+                           FileDenylist(self.config.paths.denylist), self.publisher,
+                           calibration=self.calibration)
         self.invocations: list[Invocation] = []
         self.engines_built = 0
         self.crash_at: Stage | None = None

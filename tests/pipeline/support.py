@@ -14,6 +14,7 @@ from modelhub_archiver.core.ports import CliResult, Receipt
 from modelhub_archiver.ingest import revision_dir
 from modelhub_archiver.modelhub.commands import ZERO_BYTES32
 from modelhub_archiver.pipeline import Engine, Ports, build_engine_from
+from tests.calibration.fakes import FakeCalibration
 from modelhub_archiver.testing.fakes import (
     FakeBundlePublisher, FakeCliRunner, FakeClock, FakeDenylist, FakeDisk,
     FakeHubClient, FakeRegistryChain,
@@ -99,8 +100,9 @@ class PipelineCase(TestCase):
             self.denylist.queue("is_denied", False)
         for _ in range(100):
             self.disk.queue("free_bytes", 10**12)
+        self.calibration = FakeCalibration()
         self.ports = Ports(self.hub, self.cli, self.chain, self.clock, self.disk,
-                           self.denylist, self.publisher)
+                           self.denylist, self.publisher, calibration=self.calibration)
         self.engines: list[Engine] = []
         self.addCleanup(self.close_all)
         self.engine = self.build()
@@ -145,7 +147,7 @@ class PipelineCase(TestCase):
                     requestedCopies=2, copies=[dict(providerId=i, dataSetId=9, pieceId="1", role="primary")
                                               for i in (1, 2)])
         self.cli.queue(["filecoin", "upload", str(root / "torrent.json")], CliResult(0, dict(
-            filecoin_plan(), ok=True, sent=True, files=[file], fundingTx=None,
+            filecoin_plan(), ok=True, sent=True, payer=SENDER, files=[file], fundingTx=None,
             writtenManifest=str(root / "filecoin.json"), writtenManifestSha256=DIGEST), ""))
         self.cli.queue(["pin", str(root / "filecoin.json")], CliResult(0, dict(
             published=False, manifestCID=CID, provider="dry-run"), ""))

@@ -6,6 +6,7 @@ from modelhub_archiver.core.errors import ArchiverError, BudgetReached
 from modelhub_archiver.core.model import Stage, Status
 from modelhub_archiver.state import Budget
 from modelhub_archiver.storage import FilecoinStep
+from tests.calibration.fakes import FakeCalibration
 
 from .support import DIGEST, StorageCase
 
@@ -22,9 +23,12 @@ class FilecoinTests(StorageCase):
         (self.root / "torrent.json").write_bytes(b"{}")
         self.make_step()
 
-    def make_step(self, cap=QUOTE):
+    def make_step(self, cap=QUOTE, reads=None):
+        # A dedicated payer: empty Pay account, wallet holding exactly one quote.
+        self.reads = reads if reads is not None else FakeCalibration(
+            wallet=QUOTE, deposits={TX: QUOTE})
         self.step = FilecoinStep(self.config, self.store, self.cli, self.ledger(usdfc=cap),
-                                 lambda row: self.root)
+                                 lambda row: self.root, self.reads)
 
     def preview(self, **changes):
         self.queue(dict(PLAN, ok=True, sent=False, **changes))
@@ -42,6 +46,7 @@ class FilecoinTests(StorageCase):
                     copies=[dict(providerId=i, dataSetId=9, pieceId="1", role="primary")
                             for i in range(copies)])
         body = dict(PLAN, ok=not incomplete, sent=True, files=[file], fundingTx=tx,
+                    payer=self.config.chains.calibration.sender_address,
                     writtenManifest=str(target), writtenManifestSha256=DIGEST)
         if incomplete:
             body.update(incomplete=["main/weights"], writtenManifest=None)
@@ -105,28 +110,35 @@ class FilecoinTests(StorageCase):
         self.assertEqual(second, (*first, "--fund"))
         self.assertNotIn("--fund", first)
 
-    def test_zero_and_one_unit_short_stop_before_fund(self):
-        for cap in (0, QUOTE - 1):
-            with self.subTest(cap=cap):
-                self.make_step(cap)
-                self.preview()
-                self.quote()
-                with self.assertRaises(BudgetReached):
-                    self.step.run(self.row, True)
-                self.assertFalse(self.step.ledger.open_reservations())
-                self.assertNotIn("--fund", self.sends()[-1])
-                self.assertEqual(self.store.get(self.row.repo, self.row.hf_commit), self.row)
-        self.assertEqual(len(self.sends()), 2)
+    def test_zero_cap_stops_before_any_send(self):
+        self.make_step(0)
+        self.preview()
+        with self.assertRaises(BudgetReached):
+            self.step.run(self.row, True)
+        self.assertEqual(self.sends(), [])
+        self.assertEqual(self.reads.calls, [])
+        self.assertFalse(self.step.ledger.open_reservations())
+        self.assertEqual(self.store.get(self.row.repo, self.row.hf_commit), self.row)
+
+    def test_one_unit_short_stops_before_fund(self):
+        self.make_step(QUOTE - 1)
+        self.preview()
+        self.quote()
+        with self.assertRaises(BudgetReached):
+            self.step.run(self.row, True)
+        self.assertFalse(self.step.ledger.open_reservations())
+        self.assertNotIn("--fund", self.sends()[-1])
+        self.assertEqual(self.store.get(self.row.repo, self.row.hf_commit), self.row)
+        self.assertEqual(len(self.sends()), 1)
 
     def test_already_spent_boundary(self):
         ledger = self.step.ledger
         ledger.reserve(Budget.USDFC, QUOTE, "prior")
         ledger.settle("prior", QUOTE)
         self.preview()
-        self.quote(1)
         with self.assertRaises(BudgetReached):
             self.step.run(self.row, True)
-        self.assertEqual(len(self.sends()), 1)
+        self.assertEqual(self.sends(), [])
 
     def test_disabled_funding(self):
         self.step.config = replace(self.config, filecoin=replace(self.config.filecoin, fund=False))
@@ -166,6 +178,10 @@ class FilecoinTests(StorageCase):
         self.assertEqual((row.stage, row.status), (Stage.TORRENT, Status.FAILED))
         self.assertEqual(self.budget().spent, QUOTE)
         self.store.retry(row.repo)
+        self.preview()
+        with self.assertRaises(BudgetReached):  # the paid partial exhausted the month
+            self.step.run(row, True)
+        self.make_step(2 * QUOTE)
         self.preview()
         self.upload()
         done = self.step.run(row, True)

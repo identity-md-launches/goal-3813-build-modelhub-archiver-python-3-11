@@ -65,7 +65,10 @@ class MonthlyUsdfcBudgetScenarios(ScenarioCase):
         self.set_budget(Budget.USDFC, 0)
         self.prepare_funding_stop()
         self.assert_budget_stop(self.run_send(), Budget.USDFC, Stage.TORRENT)
-        self.assertFalse(any("--fund" in args for args in self.args()))
+        # A zero monthly cap stops before any Filecoin send, funded or not, and reads nothing.
+        self.assertFalse(any(args[:2] == ["filecoin", "upload"] and "--send" in args
+                             for args in map(list, self.args())))
+        self.assertEqual(self.calibration.calls, [])
         self.assertEqual(self.chain.calls, [])
         self.assertEqual(self.row()["usdfc_spent"], 0)
         self.assertEqual(self.budget(Budget.USDFC)["reserved"], "0")
@@ -78,6 +81,9 @@ class MonthlyUsdfcBudgetScenarios(ScenarioCase):
         result = self.run_send(REPO, OTHER)
         self.assert_budget_stop(result, Budget.USDFC, Stage.TORRENT, OTHER)
         self.assertEqual(result.json()["done"], 1)
+        # The exhausted month stops before OTHER's first send: only REPO's two sends ran.
+        self.assertEqual(sum(args[:2] == ["filecoin", "upload"] and "--send" in args
+                             for args in map(list, self.args())), 2)
         self.assertEqual(self.row()["filecoin_txs"], [FUND_TX])
         self.assertEqual(self.row()["usdfc_spent"], DEPOSIT)
         budget = self.budget(Budget.USDFC)

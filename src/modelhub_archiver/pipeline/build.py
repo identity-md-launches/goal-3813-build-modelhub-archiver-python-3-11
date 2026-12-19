@@ -4,6 +4,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..adapters.calibration import CalibrationReads, JsonRpcCalibration, LazyCalibration
 from ..adapters import (
     FileDenylist, HfHubClient, PinataBundlePublisher, SystemClock, SystemDisk,
     Web3RegistryChain,
@@ -31,6 +32,8 @@ class Ports:
 
     SQLite and managed files remain real, under Config.paths (use a temporary
     directory in tests). A publisher is required only for the pinata provider.
+    Without ``calibration`` the Filecoin step reads Calibration through a lazy
+    JSON-RPC reader on ``chains.calibration.read_rpc_url``, built on first send.
     """
 
     hub: HubClient
@@ -40,6 +43,7 @@ class Ports:
     disk: Disk
     denylist: Denylist
     publisher: BundlePublisher | None = None
+    calibration: CalibrationReads | None = None
 
 
 class _LazyChain(RegistryChain):
@@ -113,7 +117,11 @@ def build_engine_from(config: Config, ports: Ports) -> Engine:
 
         download = DownloadStep(config, store, cli, ports.denylist, ledger)
         torrent = TorrentStep(config, store, cli, root_of)
-        filecoin = FilecoinStep(config, store, cli, ledger, root_of)
+        reads = ports.calibration
+        if reads is None:
+            read_url = config.chains.calibration.read_rpc_url
+            reads = LazyCalibration(lambda: JsonRpcCalibration(read_url))
+        filecoin = FilecoinStep(config, store, cli, ledger, root_of, reads)
         pin = _RevisionPin(config, store, cli, ports.publisher, filecoin.manifest_of)
         chain = config.chains.sepolia
         registry = RegistryStep(
