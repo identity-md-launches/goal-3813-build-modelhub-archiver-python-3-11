@@ -10,19 +10,21 @@ SQLite keeps one row per `(repo, hf_commit)`. A new HF revision gets a new row a
 
 ## Install
 
-Use a POSIX host (the run lock uses `fcntl`), Python **3.11 or newer**, Git for the pinned pip installation, and Node.js **20 or newer** with npm. From this checkout:
+Use a POSIX host (the run lock uses `fcntl`), **Python 3.11** (`pyproject.toml` declares `>=3.11`; the Docker image, the systemd example and the validation in [docs/validation.md](docs/validation.md) all use 3.11), Git for the pinned pip installation, and Node.js **20 or newer** with npm (the pinned CLI refuses to send without `node` 20+). From this checkout:
 
 ```sh
-python3 -B --version
+python3.11 -B --version
 node --version
 npm --version
-python3 -B -m venv .venv
+python3.11 -B -m venv .venv
 . .venv/bin/activate
-python -B -m pip install .
+python -B -m pip install . "web3==7.16.0"
 python -B -m pip install "git+https://github.com/khaed1/claude@52fa7147737b82518e279953b16fff5dee46dcd4#subdirectory=modelhub-cli"
 modelhub --version
 modelhub-archiver --help
 ```
+
+`pip install .` installs the console entry point `modelhub-archiver` (`modelhub_archiver.app:main`, from `[project.scripts]`) and `web3>=6`, the only declared dependency. `web3==7.16.0` is the version this runbook was validated with; pinning it is recommended, not required by the project. `modelhub --version` prints `modelhub 0.1.0` for the pinned commit **52fa7147737b82518e279953b16fff5dee46dcd4**; install it from that commit only, unchanged. The archiver calls it as a subprocess and parses its JSON stdout; registry reads load the ABI packaged in `modelhub_cli/abis` from the same installation, so both must live in the same Python environment.
 
 Install the Filecoin bridge dependencies in a separate Synapse folder and make its absolute path available to every live process:
 
@@ -83,23 +85,25 @@ Choose an accessible Kubo API or set `pin.provider = "pinata"` and supply the JW
 | `filecoin.network` | String: `"calibration"` | None | The only supported Filecoin network. |
 | `filecoin.parallel` | Integer ≥ 1 | None | Required field, but the current storage step always passes `--parallel 4`. Keep the example's `4`; changing this field does not tune uploads. |
 | `filecoin.https_mirrors` | Boolean | None | Required field, but the current storage step always passes `--https-mirrors`. Keep `true`; `false` does not disable mirrors. |
-| `filecoin.fund` | Boolean | None | Allow a second upload attempt with `--fund` after the requested deposit fits the USDFC budget. `false` never authorizes a deposit. |
+| `filecoin.fund` | Boolean | None | Allow a second upload attempt with `--fund` when the first attempt reports a deposit is needed and the quote fits the remaining USDFC budget. `false` never passes `--fund`; such a row is marked `failed` with `funding disabled`. |
 | `pin.provider` | String: `"kubo"` or `"pinata"` | None | Bundle publisher. Kubo uses CLI `pin --provider ipfs`; Pinata uses `pinFileToIPFS` with `cidVersion: 1`. |
 | `pin.kubo_api_url` | HTTP(S) string | None | Kubo base URL, e.g. `http://127.0.0.1:5001`, without `/api/v0/add`. The CLI also rejects credentials, queries, and fragments here. |
 | `pin.pinata_api_url` | HTTP(S) string | None | Pinata base URL, normally `https://api.pinata.cloud`; the adapter appends `/pinning/pinFileToIPFS`. |
 | `pin.pinata_jwt_env` | Environment-variable-name string | None | Name of the variable holding the runtime JWT, not the JWT itself. Read only when publishing to Pinata. |
 | `chains.calibration.wallet_rpc_url` | HTTP(S) string or `REPLACE-...` | None | Passed as `--rpc-url` for Calibration uploads and funding. |
-| `chains.calibration.read_rpc_url` | HTTP(S) string or `REPLACE-...` | None | Required and validated, but currently unused for reads or reconciliation. Filecoin operations use the wallet RPC. |
-| `chains.calibration.sender_address` | Nonzero EVM-address string or `REPLACE-...` | None | Calibration payer, passed as `--from`. |
+| `chains.calibration.read_rpc_url` | HTTP(S) string or `REPLACE-...` | None | Read-only Calibration RPC. Before each Filecoin send it must answer chain id 314159; it reads the payer's Filecoin Pay account and USDFC balance to bound exposure, and funding receipts to prove the deposit. A wrong chain or failed read fails the row before sending. |
+| `chains.calibration.sender_address` | Nonzero EVM-address string or `REPLACE-...` | None | Calibration payer, passed as `--from`. The CLI's reported payer must equal it. Use a dedicated payer (see budgets). |
 | `chains.sepolia.wallet_rpc_url` | HTTP(S) string or `REPLACE-...` | None | Wallet RPC for registry create/push transactions. |
 | `chains.sepolia.read_rpc_url` | HTTP(S) string or `REPLACE-...` | None | Read RPC for registry lookup, head, fee estimates, and transaction receipts. |
 | `chains.sepolia.sender_address` | Nonzero EVM-address string or `REPLACE-...` | None | Registry transaction sender, passed as `--from`. |
 | `chains.sepolia.registry_address` | Nonzero EVM-address string or `REPLACE-...` | None | Same registry address for reads and CLI writes; supplied as `--registry`. |
 | `chains.sepolia.relation` | String: `"BASE"` | None | New archive repositories are created with `--relation BASE`. |
-| `budgets.usdfc_per_month` | Integer ≥ 0, USDFC base units | None | Monthly recorded funding-deposit allowance; USDFC has 18 decimals. |
-| `budgets.eth_gas_per_day` | Integer ≥ 0, wei | None | Daily Sepolia registry-gas allowance. |
+| `budgets.usdfc_per_month` | Integer ≥ 0, USDFC base units (18 decimals) | None | Per UTC calendar month: bounds the payer's USDFC exposure before each Filecoin send and records proven cost afterwards. |
+| `budgets.eth_gas_per_day` | Integer ≥ 0, wei | None | Per UTC day: bounds the Sepolia sender's spendable balance before each registry write and records receipt gas afterwards. |
 | `budgets.bytes_per_day` | Integer ≥ 0, bytes | None | Daily verified HF download accounting, despite the example file's upload comment. |
 | `budgets.disk_high_water_bytes` | Integer ≥ 0, bytes | None | Managed-data size threshold checked before downloads, also subject to filesystem free space. |
+
+Value rules enforced by [core/config.py](src/modelhub_archiver/core/config.py): strings must be nonempty, printable and free of surrounding whitespace; integers must be TOML integers (not booleans or floats); addresses are `0x` plus 40 hex digits and nonzero; `pin.pinata_jwt_env` must be an identifier (`[A-Za-z_][A-Za-z0-9_]*`); both pin URLs are validated even for the provider not in use. `REPLACE-...` placeholders are accepted only in `chains.*` and only in plan mode.
 
 ## Commands and plan mode
 
@@ -122,7 +126,21 @@ modelhub-archiver --config archiver.toml takedown HuggingFaceTB/SmolLM2-135M-Ins
 
 `--limit N` limits new discovery, not already-active revisions; `--limit 0` resumes without discovering new candidates. `--only` takes one or more space-separated `OWNER/NAME` or `OWNER/NAME@COMMIT` targets and restricts both discovery and resume. A commit must be 40 lowercase hexadecimal digits. Explicit targets bypass popularity/tag/full-listing-size filters, but still undergo CLI preview, selected-size limits, denylist/takedown checks, and all send-time budgets. The discovery limit still truncates the explicit target list.
 
-`status` prints tab-separated repo, HF commit, stage, status, and last error, with no header. `report` emits JSON with `generated_at`, `rows`, `budgets`, and `totals`; row records include timestamps, sizes, costs, and available CIDs/hashes. Budget amounts are decimal strings, while row and total amounts are JSON integers. `run` emits a JSON summary and per-row stage timings; diagnostics go to stderr.
+Long options must be spelled in full: `--s`, `--se` or `--sen` are usage errors (exit 2), never consent to `--send`.
+
+`status` prints tab-separated repo, HF commit, stage, status, and redacted last error, with no header. `retry` prints `re-armed N row(s) for REPO`; `takedown` prints `takedown recorded for REPO`. Diagnostics go to stderr; URLs, bearer/basic credentials, JWTs, `hf_` tokens and credential query parameters are masked in errors and stored `last_error` text (plain `ipfs://` CIDs are kept).
+
+`run` prints one compact JSON object: `planned`, `advanced`, `done`, `skipped`, `refused`, `blocked` (counts), `stopped_by` (`null` or the budget name), and `rows`, each with `repo`, `hf_commit`, `stage`, `status`, `outcome`, `advanced`, `last_error` and `timings` (`stage`, `started_at`, `ended_at`, `seconds`, `outcome`).
+
+`report` prints one JSON object. Read it as follows:
+
+| Key | Contents |
+| --- | --- |
+| `generated_at` | UTC ISO-8601 time of the report. |
+| `rows[]` | One per `(repo, hf_commit)`: `stage`, `status`, `size_bytes`, `downloaded_bytes`, `uploaded_bytes`, `info_hash`, `piece_cids`, `bundle_cid`, `filecoin_txs`, `repo_create_tx`, `commit_push_tx`, `usdfc_spent` (base units), `gas_wei`, `last_error`, `discovered_at`, `updated_at`, `seq`. Amounts are JSON integers. |
+| `budgets` | `usdfc_per_month`, `eth_gas_per_day`, `bytes_per_day`: `window` (`YYYY-MM` or `YYYY-MM-DD`, UTC), `cap`, `spent`, `reserved` (open holds), `remaining`, `reached`. `disk_high_water_bytes`: `cap`, `used`, `remaining`, `reached`. Amounts are decimal **strings**. |
+| `totals` | `revisions`, `by_status`, and summed `size_bytes`, `downloaded_bytes`, `uploaded_bytes`, `usdfc_spent`, `gas_wei`. |
+| `progress` | `rows[]` with registry `transactions` (`stage`, `tx`, `status` = `pending`/`mined`/`reverted`, `gas_paid_wei`), `observed_gas_wei`, `unresolved_intents` (registry stages whose last record is a send intent) and `stage_timings`; `totals` with `observed_gas_wei` and registry transaction counts by status. A nonempty `unresolved_intents`, or a `reserved` amount that does not drain, means an outcome is still unknown (see below). |
 
 `retry REPO` re-arms **all** failed/blocked revisions for that repo at their saved stages, preserving outputs, history, transaction intents, and reservations. It does not run them. `takedown REPO` adds a durable local tombstone. Neither operation requires `--send`; both modify local state. Retry is refused for repos currently on the denylist or tombstoned.
 
@@ -144,9 +162,11 @@ The stage is the **last completed** stage, distinct from status. Stored stage/st
 | `previewed` | `hf import` resolves the commit and checks policy. Saves selected `size_bytes`, slug, source, licence, and build metadata in the preview event. | Checks disk, reserves download bytes, and calls the pinned `hf import --download`. Matching files from an interrupted import are verified and reused by the CLI. |
 | `downloaded` | Saves `downloaded_bytes`; event records `manifest.json`, download path, and manifest digest. CLI checks HF file hashes. | Calls `torrent create --write-manifest` with configured trackers. |
 | `torrent` | Saves `torrent.json`, the primary `info_hash`, and all build torrent paths/hashes in an event; hands off torrents when seeding is enabled. | Checks the Filecoin preview, then invokes `filecoin upload --send --parallel 4 --https-mirrors --write-manifest`, with budgeted `--fund` only if needed and enabled. |
-| `filecoin` | Saves verified `filecoin.json`, `uploaded_bytes`, `piece_cids`, returned funding hashes in `filecoin_txs`, and recorded `usdfc_spent`. Events retain provider/copy details. | Builds the bundle with CLI `pin --provider dry-run --bundle-out`, then publishes through the selected provider. |
+| `filecoin` | Saves verified `filecoin.json` and its sha256, `uploaded_bytes`, `piece_cids`, returned funding hashes in `filecoin_txs`, and the **proven** `usdfc_spent` (see budgets). Events retain provider/copy details. A symlinked `torrent.json`/`filecoin.json` is refused. | Re-hashes `filecoin.json` against the recorded sha256 (missing, symlinked or changed → `blocked`), builds the bundle with CLI `pin --provider dry-run --bundle-out`, then publishes through the selected provider. |
 | `pinned` | Saves `bundle_cid` only when the publisher CID equals the CLI CID (after removing an optional `ipfs://` prefix). | Reads `repoIdOf(slug)`, `repoExists`, and `headOf` using the pinned `modelhub_cli/abis`. Creates an absent repo with `BASE`, then pushes with the current head as `--parent-hash`. |
-| `registered` | Saves `repo_create_tx` when needed, `commit_push_tx`, and `gas_wei` after successful receipts. Send intents, hashes, receipts, and recorded head also live in events. | Applies retention/cleanup, then marks `done`. |
+| `registered` | Saves `repo_create_tx` when needed, `commit_push_tx`, and `gas_wei` after successful **verified** receipts: chain 11155111, the configured sender and registry, and exactly one `RepoCreated`/`CommitPushed` event decoded with the pinned ABI whose fields match. A receipt failing these checks is logged `unverified` and the row is `blocked`, never re-sent. Send intents, hashes, receipts, and recorded head also live in events. | Applies retention/cleanup, then marks `done`. |
+
+Before every stage after `previewed`, the disk high-water mark is checked again. `run` without `--send` stops after `previewed` (it marks newly denied rows `denied` and reports the rest as `planned`).
 
 Revision files live under `data_dir/<owner>/<name>/<hf_commit>/`, with downloads in `files/`, generated torrents in `torrents/`, the three manifests beside them, and a `<owner>--<name>@<hf_commit>.bundle.json` bundle. Keep the database and these files together for resume. Back up SQLite consistently, including any active WAL; a JSON report is not a restore backup.
 
@@ -158,26 +178,32 @@ CLI licence/hash/private/disabled/gated refusals are logged as `refused`, never 
 
 ## Budgets and their limits
 
-The four budgets apply to the shared database, across models and runs. A guarded action that would exceed a cap stops the pass with exit 3 and leaves its row `active`. Reaching a cap exactly is allowed; the next positive reservation cannot fit. A zero cap prohibits positive work charged to that budget.
+The four budgets apply to the shared database, across models and runs. A guarded action that would exceed a cap stops the pass cleanly **before** the send, with exit 3 and `stopped_by` naming the budget; the row stays `active` and the next pass continues it. Reaching a cap exactly is allowed; a zero cap prohibits positive work charged to that budget. Windows are UTC: `usdfc_per_month` uses calendar months (`YYYY-MM`), the other two use days (`YYYY-MM-DD`). Registry receipt recovery after a crash charges the receipt's UTC block day.
 
-Open reservations survive a crash and count in **every later window** until settled or released. Waiting until tomorrow does not release an unresolved spend. Settled USDFC uses UTC calendar months; gas and download bytes use UTC days. Most settlement is charged in the current window; registry receipt recovery after a crash uses the receipt's UTC block time.
+**Pending holds.** Each guarded send first writes a reservation (a *hold*) and a durable intent in one SQLite transaction. A proven outcome replaces the hold with the actual cost; a definite pre-send failure releases it. A hold whose outcome is unknown stays open through restarts and counts against **every later window** until reconciled, so waiting for the next day or month does not free it. `report.budgets.*.reserved` shows open holds.
 
-| Budget | Current accounting | Limit to understand |
-| --- | --- | --- |
-| `usdfc_per_month` | First tries Filecoin without `--fund`. If funding is needed and allowed, reserves the CLI's requested deposit before the funded attempt. If a funding hash returns, books that requested amount; if no deposit occurred, books zero. | The success JSON does not expose a final deposited amount. This is deposit accounting, not metering of all ongoing storage charges or an on-chain spending cap. A pre-funded Filecoin Pay account can be used without a new reservation. |
-| `eth_gas_per_day` | Reserves a fee estimate for each registry create/push; settles `gas_used × effective_gas_price`, including reverted transactions. Current estimates use 600,000 gas for creation and 1,500,000 for push, multiplied by gas price plus latest base fee. | These are accounting estimates, not transaction gas limits. The wallet chooses fees and gas; actual receipts may exceed the reservation and cap. The default engine does not restrict wallet balances. |
-| `bytes_per_day` | Reserves the selected preview size before HF download; settles the CLI's verified `totalBytes` once for that revision, including reused files. | Counts logical completed downloads, not wire traffic, retries, Filecoin upload copies, or seeding bandwidth. The example's “Bytes uploaded” comment does not describe the implementation. |
-| `disk_high_water_bytes` | Before downloading, compares existing file bytes under `data_dir` plus remaining planned download against the high-water mark, and checks filesystem free space. An interrupted download's existing files are counted once on disk. | Not a filesystem quota or continuous monitor. Later manifests/torrents/bundles can add bytes; watch files, SQLite outside `data_dir`, and external-client data are outside this tree. Leave headroom. |
+| Budget | What is held before the send | What is recorded after | Limit to understand |
+| --- | --- | --- | --- |
+| `usdfc_per_month` | The payer's whole **exposure**: free Filecoin Pay funds (`funds - lockupCurrent`) not already counted as credit, plus, only for a `--fund` attempt, the payer's entire USDFC wallet balance. Read through `chains.calibration.read_rpc_url`. Stops if the budget is exhausted, the CLI's deposit quote exceeds what remains, or the exposure exceeds what remains. | Proven cost: the USDFC `Transfer(payer → Filecoin Pay)` in the funding receipt plus the drop in free Pay funds across the upload; unused deposit becomes credit. Missing evidence → `blocked`, hold kept. | The exposure includes funds the upload may never touch, so a payer holding more USDFC than the remaining month's budget is refused every time. |
+| `eth_gas_per_day` | `hold = sender balance - open gas holds`, read through `chains.sepolia.read_rpc_url`. Stops unless `0 < hold`, `hold ≥ fee estimate` and `hold ≤ remaining day allowance`. The estimate is `(gas price + latest base fee) × limit` with limits 1,250,000 (repo create) and 1,500,000 (commit push). | `gas_used × effective_gas_price` from the receipt, including reverted transactions. | The whole spendable balance is held, so the sender's balance must not exceed the remaining daily allowance. Estimates are accounting only; the wallet chooses actual gas and fees. |
+| `bytes_per_day` | The selected preview size before `hf import --download`. | The CLI's verified `totalBytes` once per revision, including reused files. | Counts logical downloads, not wire traffic, retries, Filecoin upload copies or seeding bandwidth (the example TOML comment saying "uploaded" is inaccurate). |
+| `disk_high_water_bytes` | Before downloading: bytes already under `data_dir` plus the remaining planned download, and filesystem free space. Re-checked with zero planned bytes before every later stage. | — | Not a quota or continuous monitor. Torrents, manifests and bundles add bytes later; `watch_dir`, SQLite outside `data_dir` and the seeder's data are not counted. Leave headroom. |
 
-The example allows 5 USDFC in base units, 0.01 ETH in wei, 50 GiB of logical downloads per day, and a 200 GiB managed-data threshold. Those are example allocations, not recommended funding amounts.
+The example allows 5 USDFC, 0.01 ETH gas per day, 50 GiB of logical downloads per day and a 200 GiB managed-data threshold. These are example allocations, not recommended funding.
 
-**The CLI provides no hard USDFC funding cap, and wallet-selected gas fees can exceed estimates. Use dedicated Calibration and Sepolia accounts funded within your budgets, including any pre-funded Filecoin Pay balance.** FIL gas, pinning-provider charges, and continuing Filecoin storage charges are not tracked by these four controls. Filecoin retention depends on the Pay account remaining funded; an upload is not permanent storage. Review `report` and wallet/provider activity before and after sending.
+**Payer and sender constraints.** Because exposure and gas are bounded by *balances*, the budgets only hold for **dedicated accounts used by nothing else**:
 
-For a budget stop, resolve the reported capacity limit or deliberately adjust configuration, then run again; `retry` is not needed for an `active` row. Do not remove reservations to make room for a send whose outcome is unknown.
+- Calibration payer (`chains.calibration.sender_address`): keep free Filecoin Pay funds plus (when `filecoin.fund = true`) its USDFC wallet balance at or below the remaining monthly USDFC budget, and its USDFC wallet at or above any deposit quote. It also needs FIL for gas. The CLI's reported payer must equal this address, otherwise the outcome is treated as unknown (`blocked`).
+- Sepolia sender (`chains.sepolia.sender_address`): keep its ETH balance at or below `eth_gas_per_day` minus what was spent today, and above one fee estimate (with the example cap, 0.01 ETH covers a create plus a push only while `(gas price + base fee) × 1,500,000` stays under it). Both RPCs must answer the expected chain ids (314159, 11155111).
+- Another process spending from these accounts makes the archiver's accounting incomplete; it cannot see or bound that spending.
+
+**What cannot be bounded.** FIL gas on Calibration; pinning-provider charges (Kubo hosting, Pinata plan); ongoing Filecoin storage charges: after upload the payment rail keeps charging `lockupRate` per epoch while the Pay account has funds, and only the rate change is recorded, not a monthly charge; retention ends when the account runs dry, so an upload is not permanent storage; wallet-chosen fees above the estimate; spending by anything else using the same accounts; and costs of a send whose outcome is unknown until it is reconciled. The CLI has no on-chain spending cap. Review `report`, wallet history and provider invoices before and after sending.
+
+For a budget stop, resolve the reported limit (wait for the next UTC window, lower a balance, or deliberately raise a cap) and run again; `retry` is not needed for an `active` row. Do not remove reservations to make room for a send whose outcome is unknown.
 
 ## Denylist and takedowns
 
-The denylist is one HF repository per line. Matching ignores case and accepts `owner/name`, its `https://huggingface.co/owner/name` URL, `archive/owner/name`, or `owner/*`. Blank lines, lines starting with `#`, and trailing comments separated by whitespace are ignored. Missing, unreadable, or invalid UTF-8 input raises an error and prevents affected work; it never becomes an empty denylist.
+The denylist (`paths.denylist`, UTF-8, a BOM is tolerated) is one HF repository per line. Matching ignores case and accepts `owner/name`, the same prefixed by `https://huggingface.co/`, `http://huggingface.co/`, `hf.co/` or `archive/`, or `owner/*` for every repo of an owner. Blank lines, lines starting with `#`, and anything after ` #` or a tab followed by `#` are ignored. It is checked before any download, so a denied repo is never fetched. Missing, unreadable, or invalid UTF-8 input raises an error and prevents affected work; it never becomes an empty denylist.
 
 The engine rereads policy at stage boundaries, including before download and registry publication. A takedown procedure is:
 
@@ -210,6 +236,9 @@ Read `status`, `report`, and the saved error before using `retry`.
 | --- | --- |
 | CID mismatch at pinning | Check the publisher and exact bundle bytes. Kubo's chunking/UnixFS representation can differ from the CLI's raw CIDv1. Configure a compatible publisher, then retry the repo and run it again. The guard compares CIDs on every attempt; never substitute the publisher's different CID in state. |
 | Saved registry hash, no receipt yet | Leave the row `active` and run again later; recovery looks up the saved hash without resending. If a read failure marked it `failed`, fix the RPC issue and retry first. |
+| Filecoin manifest digest mismatch before pin (`filecoin.json` missing, symlinked or changed since the Filecoin step) | Restore the exact manifest from backup; never edit it to match. If it cannot be restored the revision cannot be pinned safely. |
+| `Filecoin cost evidence missing` (funding receipt or Pay-account read unavailable after an upload) | The upload may have happened and the USDFC hold stays open. Check the funding tx and Pay account on Calibration. As for any unknown outcome below, there is no reconciliation command. |
+| Registry receipt `unverified` (wrong chain, sender, target or event) | Inspect the transaction on Sepolia and the configured registry/sender. Fix the configuration, but the saved transaction is not re-sent. |
 | Filecoin send with no saved outcome, or registry intent with no saved transaction hash | Inspect the wallet/provider history, preserve the database/events, and establish what happened externally. **There is no operator reconciliation/clear command in this release.** `retry` only changes status; recovery sees the unresolved intent and blocks again, retaining reservations. Leave it blocked until a reviewed state-reconciliation repair is available. |
 | Definite failure, such as missing Synapse dependencies, funding disabled, incomplete Filecoin copies, or a reverted registry transaction | Fix the reported cause, examine any recorded costs/partial upload, then retry. Existing stages and history remain; a known failed attempt may be attempted again. |
 
@@ -257,7 +286,7 @@ sudo systemctl status modelhub-archiver.timer
 sudo journalctl -u modelhub-archiver.service
 ```
 
-`sudo systemctl stop modelhub-archiver.timer` stops future scheduled starts; it does not cancel a running pass. Exit 3 is a clean application budget stop, but the unmodified systemd unit still reports it as a failed service invocation. Use the JSON `stopped_by` field to distinguish it from an operational failure.
+`sudo systemctl stop modelhub-archiver.timer` stops future scheduled starts; it does not cancel a running pass. Exit 3 is a clean application budget stop, but the unmodified systemd unit still reports it as a failed service invocation. Use the JSON `stopped_by` field to distinguish it from an operational failure, or add `SuccessExitStatus=3` in the local override if a budget stop should not count as a failure. Exit 4 (lock held) cannot happen between timer runs because `Type=oneshot` never starts a second instance, but can if you run the CLI by hand during a pass. A pending receipt leaves the row `active`; the next timer run looks it up again. Note that the unit runs **`run --send`**: enabling the timer is the standing consent to spend within the budgets.
 
 ## Docker
 
@@ -291,37 +320,63 @@ With the example Pinata variable, add `--env PINATA_JWT` before the image name t
 
 ## Calibration/Sepolia e2e exercise
 
-[scripts/e2e_testnet.py](scripts/e2e_testnet.py) pins two Apache-2.0 models and expects a combined selected size of **57,093,514 bytes**, below 1 GB:
+[scripts/e2e_testnet.py](scripts/e2e_testnet.py) is the requester-run exercise. It pins two Apache-2.0 models in its `MODELS` constant, with a combined selected size of **57,093,514 bytes**, below 1 GB:
 
 | Repository | HF commit | Selected bytes |
 | --- | --- | ---: |
 | `timm/mobilenetv3_small_100.lamb_in1k` | `76b303ec28c466e9df37f4745dfb7aef20ab87ae` | 10,246,897 |
 | `timm/resnet18.a1_in1k` | `491b427b45c94c7fb0e78b5474cc919aff584bbf` | 46,846,617 |
 
-**The live e2e exercise has not been run by this project's authors.** The requester must supply their own wallet RPCs, sender addresses, registry, and funds. The [upstream SmolLM2 manual run](https://github.com/khaed1/claude/blob/52fa7147737b82518e279953b16fff5dee46dcd4/imd/hf-archive/README.md) is a CLI reference, not evidence that this service's e2e script has been run.
+**The live exercise has not been run by this project's authors; live behaviour is unverified.** The requester supplies their own Calibration and Sepolia wallet RPCs, read RPCs, sender addresses, registry address and funds. The [upstream SmolLM2 manual run](https://github.com/khaed1/claude/blob/52fa7147737b82518e279953b16fff5dee46dcd4/imd/hf-archive/README.md) is a CLI reference, not evidence that this script has run.
+
+Run it from the same environment as the service (it calls `modelhub_archiver.app.main` in-process, so `pip install .` and the pinned CLI must be installed, and `MODELHUB_SYNAPSE_DIR` set):
 
 ```sh
-python3 -B scripts/e2e_testnet.py --help
-python3 -B scripts/e2e_testnet.py --config archiver.toml
-python3 -B scripts/e2e_testnet.py --config archiver.toml --send
+python3.11 -B scripts/e2e_testnet.py --help
+python3.11 -B scripts/e2e_testnet.py --config archiver.toml
+python3.11 -B scripts/e2e_testnet.py --config archiver.toml --send
+python3.11 -B scripts/e2e_testnet.py --config archiver.toml --send --resume-attempts 5 --resume-wait 60
 ```
 
-The default reads configuration and prints a fixed **no-network plan**, unlike the normal archiver's HF-contacting plan. The live form checks the two wallet chain IDs, previews both pins before either download, rejects changes in licence/commit/slug/selected size, then runs the ordinary pipeline with those two explicit targets.
+| Flag | Meaning |
+| --- | --- |
+| `--config FILE` | Required. The same TOML as the service. |
+| `--send` | Consent to spend. Without it the script reads the config and prints one fixed `{"event":"plan",...}` line (models, `sendRequired`, chain ids 314159/11155111) without any network contact, and exits 0. Abbreviations are rejected. |
+| `--resume-attempts N` | 0–20, default 3: bounded receipt look-ups after the send pass, only while every pin is `pending` or completed. |
+| `--resume-wait SECONDS` | 0–600, default 30: pause before each look-up. |
 
-Use `discovery.limit >= 2` and per-repo/byte/disk allowances sufficient for both models, including any existing reservations/data. Popularity/tag filters do not apply to these explicit targets; denylist, tombstones, CLI checks, and budgets do. Configure the same working directory/environment as the main service. Decide whether to retain files with seeding before starting.
+Before any send, `--send` checks, in order: no `REPLACE-...` placeholder; `discovery.limit ≥ 2`, `max_bytes_per_repo ≥ 46,846,617`, `bytes_per_day` and `disk_high_water_bytes ≥ 57,093,514` (refused before any network contact); `eth_chainId` of both **wallet** RPCs is 314159 and 11155111; both CLI previews report the pinned commit, `apache-2.0`, not gated, the CLI slug, the exact byte counts and builds of at least 127 bytes. Then it runs `run --send --only <both pins>` and `report`. Budgets, the denylist and tombstones apply as in a normal pass; popularity and tag filters do not. Decide on seeding (file retention) before starting, and fund the payer and sender within the constraints in the budgets section: the USDFC exposure and gas balance rules apply here too, so an over-funded account stops the exercise with exit 3.
 
-The script prints JSON lines for stage timings, per-model `infoHash`, `pieceCIDs`, `bundleCID`, available `txHashes`, and a final summary. Filecoin hashes are limited to what the CLI exposes (funding transactions), not every internal SDK transaction. Exit 0 requires both rows to be `registered`/`done`; a pending row or budget stop produces exit 1 even if the archiver pass itself returned normally. Usage/config/preflight validation errors use exit 2. Re-running with the same state resumes active work; blocked/failed rows still need the handling above.
+Output is JSON lines on stdout (all keys sorted), diagnostics on stderr as `e2e error: ...` (redacted, at most 300 characters):
+
+- `{"event":"stage",...}`: per-stage timings, starting with a `preflight` stage per model.
+- `{"event":"resume_attempt",...}` / `{"event":"resume_error",...}`: each bounded look-up.
+- `{"event":"resume","pending",...,"command",...}`: printed when receipts are still pending; `command` is the exact `modelhub-archiver --config FILE run --send --limit 0 --only <pins>` to run later. It looks up saved hashes and never re-sends.
+- `{"event":"model",...}`: per model `repo`, `commit`, `registered`, `infoHash`, `pieceCIDs`, `bundleCID`, `txHashes` (`filecoin` funding txs, `repoCreate`, `commitPush`), `transactions` with `gasPaidWei`, `stages` timings, `persistedStages`, `outcome`, `lastError`.
+- `{"event":"summary",...}`: last line, with `archiverExitCode`, `resumeExitCodes`, `registered`, `outcome`, `stoppedBy`, `models`.
+
+Filecoin hashes are limited to what the CLI exposes (funding transactions), not every internal SDK transaction.
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Both pins `registered`/`done` and the archiver exited 0. |
+| 1 | A pin failed, or a runtime/CLI/transport error. |
+| 2 | Usage, configuration, limit or preflight refusal (nothing sent). |
+| 3 | A budget stopped the pass. |
+| 5 | A pin is `blocked` (unknown outcome, CID mismatch, unverified receipt). |
+| 6 | Receipts still pending after the bounded look-ups. |
+
+The worst per-model outcome decides the code (failed, blocked, budget stop, pending). **Safe resumption:** re-running the same `--send` command against the same database resumes active work and never repeats a completed stage; for exit 6 prefer the printed `resume` command. Exit 5 and 1 need the blocked/failed handling above first; do not delete the database or start a new one to "retry" the exercise, as that discards the holds and intents that prevent double spending.
 
 ## Development and checks
 
-The service uses the Python standard library except for the registry adapter's lazy `web3` import and the external CLI; `modelhub_cli` is also imported lazily there to load its packaged ABI. The project does not define a development extras group. Install pytest and mypy in your development environment, then run from the checkout:
+The service uses the standard library except for the registry adapter's lazy `web3` import and the external CLI (`modelhub_cli` is imported lazily to load its packaged ABI). There is no development extras group. With the virtual environment from the install section active, install the tools and run from the checkout:
 
 ```sh
-python3 -B -m pip install pytest mypy
-python3 -B tools/check.py layout && test -s README.md
-python3 -B tools/check.py all
-python3 -B -m pytest -p no:cacheprovider
-python3 -B -m mypy --strict --cache-dir=/dev/null src
+python -B -m pip install pytest mypy
+python3.11 -B tools/check.py all
+python -B -m pytest -q -p no:cacheprovider
+python -B -m mypy --strict --cache-dir=/dev/null src scripts/e2e_testnet.py
 ```
 
-`tools/check.py` parses Python sources and runs standard-library `unittest` discovery for the named existing test directories; `all` selects every test directory. It requires Python 3.11+ and can re-execute a suitable `python3.x` found on PATH. The suite uses `unittest.TestCase`, temporary directories, and fakes for HF, CLI subprocesses, chains, and providers; no live wallets or model downloads are needed. There are no documentation-specific tests. Keep scratch experiments in `test/scratch/` and do not submit dependencies, caches, or build output.
+`tools/check.py` parses every Python file and runs standard-library `unittest` discovery for the named test folders (`all` selects every folder under `tests/`); it needs Python 3.11+ and re-executes a suitable `python3.x` from PATH. The suites fake HF, CLI subprocesses, chains and providers; no network, wallet or model download is used. `tests/runbook` checks this README against the code: every configuration key against the example TOML and the loader, the entry point, the systemd unit/timer, Dockerfile and script paths, the CLI pin, gas estimate limits, exit codes and the exact e2e model pins. [docs/validation.md](docs/validation.md) records the latest results, what was not run (Docker build, systemd, live e2e) and how to reproduce them. Keep scratch work in `test/scratch/` and do not commit dependencies, caches or build output.

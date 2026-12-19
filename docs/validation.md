@@ -1,51 +1,115 @@
-# Documentation delivery and validation
+# Developer validation
 
-This documentation change updates the operator runbook against the supplied source checkout at `512635f1ae202f20673f01646e780ff770c0d799`. The batch board was read before work and again after the separately owned scenarios target landed; the source and tests checked here are those present in this checkout.
+This file explains how to reproduce the offline checks on modelhub-archiver and records what they showed when the runbook in [README.md](../README.md) was last checked. It replaces the earlier delivery notes, whose 271-test record came from an older tree and left out later scenarios.
 
-Files written:
+## What was checked, and what was not
 
-- `README.md`: installation, all 34 configuration keys with types and explicit absence of defaults, command examples, plan/send behavior, persisted stages and recovery, budgets and their limits, takedowns, seeding/retention, blocked rows, systemd, Docker, the requester-run e2e exercise, and development checks.
-- `docs/validation.md`: this delivery record.
-- `artifacts/goal/batches/e03-build/items/docs/result.json`: the required separate result, left untracked.
+| Kind | Status |
+| --- | --- |
+| Static and offline checks: syntax parse, unittest/pytest suites with fakes for HF, the CLI, chains and pin providers, `mypy --strict` | **Run, passing** (see results) |
+| README against code (`tests/runbook`): config keys, entry point, unit, script and Docker paths, CLI pin, e2e model pins, exit codes, gas estimate limits, documented commands parsed by the real parser | **Run, passing** |
+| `scripts/e2e_testnet.py` plan mode (no `--send`, no network) | **Run, passing** |
+| `docker build` / `docker run` | **Not run.** No `docker` binary is installed in the validation environment. The Dockerfile was only read and its paths and pins compared. |
+| systemd unit/timer installation and execution | **Not run.** The units were parsed as text by `tests/runbook`. `systemd-analyze calendar '*-*-* 03:00:00 UTC'` accepted the timer expression (exit 0, next elapse 03:00 UTC). `systemd-analyze verify` on copies of both units exited 1 with `Failed to setup working directory: Read-only file system` (a sandbox limit, not a unit error), so unit verification is unconfirmed. No unit was installed and no timer fired. |
+| Live e2e on Calibration and Sepolia (`--send`) | **Not run; live behaviour is unverified.** It needs the requester's wallet RPCs, accounts and funds. No live HF download, Filecoin upload, pin or registry transaction has been made by this validation. |
+| Installing the Synapse bridge (`npm install @filoz/synapse-sdk@3 viem`) | **Not run.** The requirement was confirmed in the pinned CLI source (`modelhub_cli/filecoin.py`). |
 
-Public names/signatures added or changed: **none**. This part changes documentation only; it defines no Python API, command, or configuration key.
+## Environment used
 
-## Checks performed
+- Python 3.11.18. `tools/check.py` ran with the system `python3.11`, with no third-party packages.
+- A disposable virtual environment in `test/scratch/venv` (not submitted) held:
+  - `web3` 7.16.0
+  - pytest 9.2.0
+  - mypy 2.5.0
+  - modelhub-cli 0.1.0, installed from `git+https://github.com/khaed1/claude@52fa7147737b82518e279953b16fff5dee46dcd4#subdirectory=modelhub-cli`
+  - this project, installed with `pip install -e . --no-deps`
+- Node v24 was present but no test uses it.
 
-Validation used Python 3.13.5, pytest 9.2.0, and mypy 2.5.0. Python was invoked with `-B`; pytest caching and mypy's disk cache were disabled.
+## Reproduce
 
-The system Python initially had no pip, pytest, or mypy. The `python3 -B -m pip --version` probe reported “No module named pip” (one unavailable-tool probe, no test failure). Tools were then installed successfully into disposable scratch space:
+From a clean checkout:
 
 ```sh
-mkdir -p test/scratch/.docs-tools
-curl -fsSL 'https://bootstrap.pypa.io/pip/pip.pyz' -o test/scratch/.docs-tools/pip.pyz
-python3 -B test/scratch/.docs-tools/pip.pyz --isolated --disable-pip-version-check install --target test/scratch/.docs-tools/packages --no-compile --no-cache-dir pytest mypy
+python3.11 -B -m venv test/scratch/venv
+test/scratch/venv/bin/python -B -m pip install "web3==7.16.0" pytest mypy \
+  "git+https://github.com/khaed1/claude@52fa7147737b82518e279953b16fff5dee46dcd4#subdirectory=modelhub-cli"
+test/scratch/venv/bin/python -B -m pip install -e . --no-deps
+python3.11 -B tools/check.py layout core state modelhub adapters ingest storage publish pipeline app scenarios e2e redaction calibration registry gas progress release runbook
+python3.11 -B tools/check.py all
+test/scratch/venv/bin/python -B -m pytest -q -p no:cacheprovider
+test/scratch/venv/bin/python -B -m mypy --strict --cache-dir=/dev/null src scripts/e2e_testnet.py
+test/scratch/venv/bin/python -B -m mypy --strict --cache-dir=/dev/null tests/runbook
+test/scratch/venv/bin/modelhub-archiver --help
+python3.11 -B scripts/e2e_testnet.py --config config/archiver.example.toml
+python3.11 -B scripts/e2e_testnet.py --config config/archiver.example.toml --sen   # must be a usage error
+git diff --check
 ```
 
-A standard-library copy operation copied `src`, `tests`, `config`, `deploy`, `tools`, `scripts`, and the root files required by layout tests to `test/scratch/.docs-verification/checkout`. It included no Git metadata. Tests and type checking below used that independent copy, with `PYTHONPATH="$PWD/../../.docs-tools/packages"` for pytest/mypy.
+`test/scratch/` is disposable. Nothing in it is committed.
 
-| Command / check | Location | Exit | Passed | Failed |
-| --- | --- | ---: | --- | ---: |
-| `python3 -B tools/check.py layout && test -s README.md` | Repository root | 0 | 24 tests; README nonempty; 78 Python files parsed | 0 |
-| `python3 -B tools/check.py all` | Independent copy | 0 | 271 tests; 78 Python files parsed | 0 |
-| `python3 -B -m pytest -p no:cacheprovider` | Independent copy, scratch tools on PYTHONPATH | 0 | 271 tests | 0 |
-| `python3 -B -m mypy --strict --cache-dir=/dev/null src` | Independent copy, scratch tools on PYTHONPATH | 0 | 37 source files, no issues | 0 |
-| `python3 -B -` (inline standard-library README audit) | Repository root | 0 | 34 config keys/default declarations; 14 archiver argument lists; 2 e2e argument lists; 2 pinned fixture records; 7 relative links | 0 |
-| `bash -n test/scratch/.docs-shell-examples.sh` | Repository root | 0 | Syntax check of 13 extracted shell blocks | 0 |
-| `PYTHONPATH=src python3 -B -m modelhub_archiver --help` | Repository root | 0 | Help lists all six documented subcommands | 0 |
-| `python3 -B scripts/e2e_testnet.py --config config/archiver.example.toml` | Repository root | 0 | No-network plan prints the two expected pins and chain IDs | 0 |
-| `git diff --check` | Repository root | 0 | Whitespace check | 0 |
+## Results (2026-12-19, on the tree with the runbook change)
 
-The inline audit compared README table keys with every leaf in the example TOML and checked the config dataclasses for missing defaults. It parsed example arguments through the actual app/e2e parsers without executing their operations, compared e2e fixture pins/sizes, and checked local links. Config meanings, budget accounting, and recovery claims were also read against their implementations. Shell syntax checking did not execute installation, spending, or deployment examples.
+| Command | Exit | Result |
+| --- | ---: | --- |
+| `python3.11 -B tools/check.py layout … release runbook` (the target check) | 0 | 563 tests OK, all files parsed |
+| `python3.11 -B tools/check.py all` | 0 | 563 tests OK; no skips, no expected failures |
+| `pytest -q -p no:cacheprovider` | 0 | 563 passed, 392 subtests passed; no skips or xfails |
+| `mypy --strict --cache-dir=/dev/null src scripts/e2e_testnet.py` | 0 | no issues in 40 source files |
+| `mypy --strict --cache-dir=/dev/null tests/runbook` | 0 | no issues in 2 source files |
+| `modelhub-archiver --help` (installed entry point) | 0 | lists `run`, `status`, `retry`, `takedown`, `report` |
+| `e2e_testnet.py --config config/archiver.example.toml` | 0 | one `plan` line with both pinned models and chain ids 314159/11155111 |
+| `e2e_testnet.py … --sen` | 2 | `unrecognized arguments: --sen` (abbreviation refused) |
+| `bash -n` on every `sh` block of README.md | 0 | syntax only, nothing executed |
+| `git diff --check` | 0 | — |
+| `systemd-analyze calendar '*-*-* 03:00:00 UTC'` | 0 | valid; next elapse daily 03:00 UTC |
+| `systemd-analyze verify` (unit copies in a temp dir) | 1 | `Failed to setup working directory: Read-only file system`, an environment failure; unverified |
 
-There were no failing tests or type errors to repair. The earlier holder's Python-version failure did not occur here. Source inspection used read-only `rg`, `cat`, `sed`, and Git queries; the board and pinned CLI documents were fetched for reference. No service code or deployment/configuration files were changed.
+Before this change the same tree ran 539 tests. The 24 new tests are in `tests/runbook/test_runbook.py`:
 
-## Limits and remaining work
+- **`ConfigurationKeys`**
+  - The README key table equals the example TOML's leaf keys.
+  - The example loads with the real loader.
+  - Removing any one key is a `ConfigError`.
+  - Placeholders block `--send`.
+  - Budget and timeout units are documented.
+- **`EntryPointAndPaths`**
+  - Checks the `[project.scripts]` entry point and the Python 3.11 pins.
+  - Checks that relative links exist, and that the unit, timer, Dockerfile, e2e script, example config and this file are linked.
+  - Checks the systemd install commands.
+  - Checks the service and timer settings against the README.
+  - Checks Docker mounts and UID against the example paths.
+- **`Pins`**
+  - Checks the CLI commit in the README and Dockerfile, and the Synapse setup.
+  - Checks the exact e2e `MODELS` repos, commits and byte counts, and that their total is under 1 GB.
+  - Checks the e2e exit codes and flag bounds.
+  - Checks the registry gas estimate limits.
+- **`Commands`**
+  - Every documented `modelhub-archiver --config …` line parses with the real parser.
+  - Every subcommand and every archiver exit code is documented.
+  - Plan mode is the default and `--sen` is refused.
+  - The unverified-live statement is present.
 
-All requested runbook topics are covered. The following limits are explicit rather than filled in with invented behavior:
+## Failures and repairs during validation
 
-- The code has no command to reconcile a Filecoin send without an outcome or a registry intent without a saved hash. Generic retry blocks it again. The runbook explains this gap, preserves reservations/evidence, and does not offer unsafe database edits. Implementing reconciliation belongs to the service owners.
-- The current Filecoin step ignores the parallel/mirror config values and fixes them to four/true; the Calibration read RPC is required but unused. USDFC accounting books requested deposits, and byte accounting counts logical downloads. These are documented as current behavior.
-- The live e2e exercise was **not run by the authors**. Only its offline plan and fake-based tests ran. Live uploads, wallet signing, retrieval, Docker builds, and systemd deployment were not exercised by this documentation task.
-- The request for verification copies physically outside the repository could not be met within the writable sandbox: permitted locations are inside the checkout. Independent source/tool copies were therefore kept in the explicitly permitted `test/scratch/` area. They are disposable and not submitted.
-- The 271-test count applies to tests present in the supplied checkout, not to the separately landed scenarios files that were absent here. No other worker's files were imported or modified.
+The only failures were in the new runbook tests while they were being written; no repository code failed:
+
+- `ast.literal_eval` could not read `EXIT_CODES`, whose keys are names. The test now resolves those names through the script's constants.
+- The documented `modelhub-archiver --help` line was fed to the parser, and `--help` exits 0. Only `--config` command lines are parsed now.
+- mypy reported a `sorted()` type-variable error in the test. Fixed with a typed dict.
+
+The earlier record's "Python version failure" did not reproduce: `tools/check.py` passes on the system Python 3.11.18 without third-party packages.
+
+## Known limitations
+
+These are documented in the README; this validation did not change them:
+
+- `filecoin.parallel` and `filecoin.https_mirrors` are required keys but ignored. The upload always passes `--parallel 4 --https-mirrors`.
+- There is no reconciliation command for an unknown Filecoin or registry outcome. Such rows stay `blocked` and their budget holds stay open in every later window.
+- Budgets bound the payer's and sender's balances, not exact spend. They cannot bound:
+  - FIL gas
+  - pinning-provider charges
+  - continuing Filecoin rail charges
+  - wallet-chosen fees above the estimate
+  - other users of the same accounts
+- The example TOML comment calls `bytes_per_day` "bytes uploaded"; the code counts verified downloads. The TOML is outside this change's scope.
+- A clean budget stop exits 3, which the shipped systemd unit reports as a failed run unless `SuccessExitStatus=3` is added in an override.
